@@ -255,4 +255,38 @@ void gba_run(void (*entry_func)(void));
 /* Shutdown */
 void gba_shutdown(void);
 
+/* ---- Embedding API ----
+ * For hosts that drive the runtime themselves. Additive: inert unless the
+ * host uses them, so every existing consumer (the generated game's main, the
+ * conformance harness) is unchanged. */
+
+/* Init from memory: the same machine gba_init builds, from a ROM image the
+ * host already holds. No save path is derived, so the runtime never touches
+ * the filesystem for saves: persistence belongs to the host (the SRAM
+ * accessors below). The image is copied into the runtime's own buffer. */
+void gba_init_bytes(const u8* rom, u32 len);
+
+/* SRAM/flash accessors: the save buffer's meaningful bytes (`backup_size`,
+ * e.g. 0x10000 for a 64 KiB flash part, never the 128 KiB allocation) at
+ * offset 0, the same bytes sram_save/sram_load write and read. Copy out: the
+ * byte count written, or 0 for a null buffer or one shorter than the save.
+ * Copy in: the byte count written, or 0 when `len` is not the cart's save
+ * size (a partial blob is not a save; the buffer keeps its bytes). */
+u32 gba_backup_size(void);
+u32 gba_sram_copy_out(u8* dst, u32 cap);
+u32 gba_sram_copy_in(const u8* src, u32 len);
+
+/* Snapshot serialization (save states): the runtime's own validator state
+ * (MachineState) PLUS the SRAM buffer the validator's struct omits, plus a
+ * format word — [MachineState][backup_size SRAM bytes][u32 format, LE].
+ * Every field is an integer or a byte array (no doubles, no pointers, the
+ * struct's padding zero on every target), so the serialization is
+ * byte-identical across build targets and hashable as the machine's full
+ * state. save: bytes written, 0 if `cap` is too small. load: 1 restored,
+ * 0 refused (wrong length or format word — the machine keeps its state).
+ * size: the exact byte count both use. */
+u32 gba_snapshot_size(void);
+u32 gba_snapshot_save(u8* out, u32 cap);
+u32 gba_snapshot_load(const u8* in, u32 len);
+
 #endif /* GBA_RUNTIME_H */

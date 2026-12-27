@@ -95,6 +95,19 @@ static FILE* s_input = NULL;     /* --input script: "<frame> <keymask hex>" line
 static long  s_next_input_frame = -1;
 static u16   s_next_input_keys = 0;
 
+/* Embedding API state: inert unless the setters below are called, so every
+ * existing consumer is unchanged. */
+
+/* Headless runs compose only the frames they keep (record/screenshot):
+ * "drawing is half a headless run". A host that presents every frame forces
+ * composition on; the flag lifts the skip, the drawing path is unchanged. */
+static int s_force_render = 0;
+
+/* Frame-boundary hook: display_pace() is called once per VBlank, after the
+ * frame is composed: the one point per frame where a host can take the frame
+ * and hand back input (the host then owns the clock). */
+static void (*s_pace_hook)(void) = NULL;
+
 #ifdef _WIN32
 #define popen _popen
 #define pclose _pclose
@@ -362,7 +375,7 @@ void display_render_line(int y) {
     /* Headless, only the frames that are kept get drawn: recorded ones, and
      * the --screenshot frame (the last one before --frames, or any frame
      * when the shot is taken at exit). Drawing is half a headless run. */
-    if (s_headless && !s_record &&
+    if (s_headless && !s_record && !s_force_render &&
         !(s_shot_path && (!s_max_frames || s_frame_no + 1 >= s_max_frames)))
         return;
     u16 dispcnt = io_read16(REG_DISPCNT);
@@ -443,6 +456,7 @@ void display_render_line(int y) {
 int display_headless(void) { return s_headless; }
 
 void display_pace(void) {
+    if (s_pace_hook) { s_pace_hook(); return; }
 #ifndef GBA_NO_SDL
     if (!s_headless) SDL_Delay(16);
 #endif
@@ -641,6 +655,30 @@ u16 display_get_keys(void) {
     /* KEYINPUT is active-low: 0 = pressed, 1 = not pressed */
     return (u16)(~s_keys_pressed) & 0x03FF;
 }
+
+/* ---- Embedding API ----
+ * Each call is a door next to state that already exists; none changes what an
+ * existing consumer (SDL window, --record, --input script, --frames) sees. */
+
+/* Key injection: the host's pad word becomes the key source. `pressed` is in
+ * the same bit order as the SDL path (bit set = pressed); display_get_keys
+ * applies the active-low inversion at each VBlank refresh of KEYINPUT,
+ * exactly as before. The SDL and script paths are the only other writers of
+ * this state, and a headless host uses neither, so this setter is the key
+ * source there. */
+void display_set_keys(u16 pressed) { s_keys_pressed = pressed; }
+
+/* Forced composition: compose every frame, not only the kept ones. */
+void display_force_render(void) { s_force_render = 1; }
+
+/* Pixel access: the composed 240x160 frame, ARGB8888 (memory bytes B,G,R,A,
+ * alpha unused). The writer is the emulation thread; read it only at the
+ * frame boundary (from the pace hook, or while that thread is parked). */
+const u32* display_framebuf(void) { return s_framebuf; }
+
+/* Frame-boundary hook: called once per VBlank from display_pace(), after the
+ * frame is composed. Replaces the SDL_Delay pacing when set. */
+void display_set_pace_hook(void (*fn)(void)) { s_pace_hook = fn; }
 
 void display_shutdown(void) {
     if (s_shot_path && !(s_max_frames && s_frame_no >= s_max_frames)) write_bmp(s_shot_path);

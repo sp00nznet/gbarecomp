@@ -37,4 +37,27 @@ u16 display_get_keys(void);
 /* Shutdown SDL. */
 void display_shutdown(void);
 
+/* ---- Embedding API ----
+ * For hosts that drive the runtime themselves (a libretro-style core, a
+ * browser build, a test harness). Additive: every call is inert unless the
+ * host uses it, so the SDL and --input-script behaviour above is unchanged. */
+
+/* Key injection: set the key source directly (same bit order as the SDL
+ * path: bit set = pressed; display_get_keys applies the active-low inversion
+ * at each VBlank refresh of KEYINPUT, as always). */
+void display_set_keys(u16 pressed);
+
+/* Forced composition: compose every frame, not only the kept ones
+ * (record/screenshot), for a host that presents every frame. */
+void display_force_render(void);
+
+/* Pixel access: the composed 240x160 frame (ARGB8888; memory bytes
+ * B,G,R,A). Written by the emulation thread each frame; read between frames. */
+const u32* display_framebuf(void);
+
+/* Frame-boundary hook: called once per VBlank from display_pace(), after the
+ * frame is composed: the one point per frame where a host can take the frame
+ * and hand back input. Replaces the SDL_Delay pacing when set. */
+void display_set_pace_hook(void (*fn)(void));
+
 #endif
