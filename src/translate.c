@@ -1193,10 +1193,12 @@ void translate_emit_footer(TranslateCtx* ctx) {
     emit_raw(ctx, "}\n");
 }
 
-/* MSVC's optimizer is superlinear in function size: Advance Wars' 14k-line
+/* The optimizers are superlinear in function size: Advance Wars' 14k-line
  * func_0809E6D2 (under 200 blocks, ~5k instructions) held one TU at /O1 for
- * over an hour. Functions above this many instructions compile unoptimized;
- * they are rare and mostly straight-line, so little speed is lost. */
+ * over an hour on MSVC alone; gcc -O1 shows the same pathology (a 40MB
+ * function did not finish in 40 minutes). Functions above this many
+ * instructions compile unoptimized on every compiler; they are rare and
+ * mostly straight-line, so little speed is lost. */
 #define HUGE_FUNC_INSNS 1500
 #define HUGE_FUNC_BLOCKS 250
 
@@ -1219,7 +1221,20 @@ void translate_function(TranslateCtx* ctx, const Function* func) {
     bool huge = function_is_huge(ctx, func);
     emit_raw(ctx, "\n/* Function at 0x%08X (%s) */\n",
              func->entry, func->mode == CODE_ARM ? "ARM" : "Thumb");
-    if (huge) emit_raw(ctx, "#ifdef _MSC_VER\n#pragma optimize(\"\", off)\n#endif\n");
+    if (huge) emit_raw(ctx,
+        "#if defined(_MSC_VER)\n"
+        "#pragma optimize(\"\", off)\n"
+        "#elif defined(__clang__)\n"
+        "__attribute__((optnone))\n"
+        "#elif defined(__GNUC__)\n"
+        /* Caveats: the attribute applies to this function only - it cannot
+         * stop the rest of the TU being optimized, and gcc may still run
+         * passes the -O0 switch would not disable. Harmless here: these
+         * functions are huge and standalone, worst case is a slow compile.
+         * clang ignores gcc's optimize attribute (hence the optnone branch,
+         * clang >= 9); older compilers get neither and compile as before. */
+        "__attribute__((optimize(\"O0\")))\n"
+        "#endif\n");
     emit_raw(ctx, "void func_%08X(void) {\n", func->entry);
     emit_raw(ctx, "    RECOMP_ENTER(0x%08Xu);\n", func->entry);
     ctx->indent = 1;
@@ -1378,7 +1393,7 @@ void translate_function(TranslateCtx* ctx, const Function* func) {
     ctx->num_local_blocks = 0;
     free(sorted_blocks);
     emit_raw(ctx, "}\n");
-    if (huge) emit_raw(ctx, "#ifdef _MSC_VER\n#pragma optimize(\"\", on)\n#endif\n");
+    if (huge) emit_raw(ctx, "#if defined(_MSC_VER)\n#pragma optimize(\"\", on)\n#endif\n");
 }
 
 void translate_all(TranslateCtx* ctx) {
