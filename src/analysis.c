@@ -941,6 +941,125 @@ static int func_cmp(const void* a, const void* b) {
     return 0;
 }
 
+/* ---- Block address -> block index hash map ---- */
+
+/* Open-addressing map from a block's start address to its block index, so
+ * callers that need the index (Phase 6's merge pass) don't scan all blocks.
+ * Empty slots hold value -1. A duplicate start address keeps the first
+ * inserted index - the same first-match-in-array-order rule the linear
+ * scans used. */
+typedef struct {
+    u32 addr;
+    int value;
+} BlockIndexMap;
+
+static u32 block_map_slot(u32 addr, u32 mask) {
+    /* Fibonacci hashing; the high bits of the product stay well mixed even
+     * for word-aligned GBA addresses */
+    u64 h = (u64)addr * 2654435761ull;
+    return (u32)(h >> 32) & mask;
+}
+
+static void block_map_insert(BlockIndexMap* map, u32 mask, u32 addr, int value) {
+    u32 i = block_map_slot(addr, mask);
+    while (map[i].value >= 0) {
+        if (map[i].addr == addr) return;
+        i = (i + 1) & mask;
+    }
+    map[i].addr = addr;
+    map[i].value = value;
+}
+
+static int block_map_lookup(const BlockIndexMap* map, u32 mask, u32 addr) {
+    u32 i = block_map_slot(addr, mask);
+    while (map[i].value >= 0) {
+        if (map[i].addr == addr) return map[i].value;
+        i = (i + 1) & mask;
+    }
+    return -1;
+}
+
+/* ---- Per-function block membership hash set ---- */
+
+/* Open-addressing set of the block addresses of one function. Phase 6's
+ * "is this block already in our function?" check and merge-append use it
+ * instead of rescanning func->block_addrs: that scan is O(B) per edge and
+ * B reaches tens of thousands on the big merged functions of a large ROM
+ * (Advance Wars 2), which is what makes the pass hang. Same answers, O(1) average. */
+typedef struct {
+    u32* addrs;   /* keys, valid where values >= 0 */
+    int* values;  /* >= 0 = occupied slot */
+    u32 mask;
+    int count;
+} memb_t;
+
+static u32 memb_slot(u32 addr, u32 mask) {
+    u64 h = (u64)addr * 2654435761ull;
+    return (u32)(h >> 32) & mask;
+}
+
+static void memb_grow(memb_t* m) {
+    u32 old_size = m->mask + 1u;
+    u32 new_size = old_size * 2u;
+    u32* naddr = malloc(new_size * sizeof(u32));
+    int* nval = malloc(new_size * sizeof(int));
+    for (u32 i = 0; i < new_size; i++) nval[i] = -1;
+    u32 nmask = new_size - 1u;
+    for (u32 i = 0; i < old_size; i++) {
+        if (m->values[i] >= 0) {
+            u32 t = memb_slot(m->addrs[i], nmask);
+            while (nval[t] >= 0) t = (t + 1) & nmask;
+            naddr[t] = m->addrs[i];
+            nval[t] = 0;
+        }
+    }
+    free(m->addrs);
+    free(m->values);
+    m->addrs = naddr;
+    m->values = nval;
+    m->mask = nmask;
+}
+
+static void memb_insert(memb_t* m, u32 addr) {
+    u32 s = memb_slot(addr, m->mask);
+    while (m->values[s] >= 0) {
+        if (m->addrs[s] == addr) return;
+        s = (s + 1) & m->mask;
+    }
+    m->addrs[s] = addr;
+    m->values[s] = 0;
+    m->count++;
+    if ((u32)m->count * 2u >= m->mask + 1u) memb_grow(m);
+}
+
+static bool memb_has(const memb_t* m, u32 addr) {
+    u32 s = memb_slot(addr, m->mask);
+    while (m->values[s] >= 0) {
+        if (m->addrs[s] == addr) return true;
+        s = (s + 1) & m->mask;
+    }
+    return false;
+}
+
+static memb_t* memb_build(const u32* addrs, int n) {
+    u32 size = 16;
+    while (size < (u32)n * 2u + 2u) size *= 2;
+    memb_t* m = malloc(sizeof(memb_t));
+    m->addrs = malloc(size * sizeof(u32));
+    m->values = malloc(size * sizeof(int));
+    for (u32 i = 0; i < size; i++) m->values[i] = -1;
+    m->mask = size - 1u;
+    m->count = 0;
+    for (int i = 0; i < n; i++) memb_insert(m, addrs[i]);
+    return m;
+}
+
+static void memb_free(memb_t* m) {
+    free(m->addrs);
+    free(m->values);
+    free(m);
+}
+
 /* ---- Public API ---- */
 
 AnalysisCtx* analysis_create(const GbaRom* rom) {
@@ -1214,57 +1333,44 @@ void analysis_run(AnalysisCtx* ctx) {
     {
         int merged = 0;
 
-        /* Build block -> owner function index map */
-        /* Also build block address -> block index map */
-        int* block_owner = calloc(ctx->num_blocks, sizeof(int));  /* block_idx -> func_idx, -1 = unowned */
-        for (int i = 0; i < ctx->num_blocks; i++) block_owner[i] = -1;
+        /* Per-function membership hash sets are built inside the DFS below
+         * ("is block X already in function F?" in O(1)); they replace the
+         * old block_owner map plus the per-edge linear scans over
+         * func->block_addrs, which are O(B) per edge with B up to tens of
+         * thousands on a large ROM. */
 
-        for (int fi = 0; fi < ctx->num_functions; fi++) {
-            Function* func = &ctx->functions[fi];
-            for (int bi = 0; bi < func->num_blocks; bi++) {
-                /* Find block index for this address */
-                for (int j = 0; j < ctx->num_blocks; j++) {
-                    if (ctx->blocks[j].start == func->block_addrs[bi]) {
-                        block_owner[j] = fi;
-                        break;
-                    }
-                }
-            }
-        }
+        /* Hash map: block start address -> block index (open addressing,
+         * first index wins on a duplicate start - the same first-match rule
+         * the O(num_blocks) linear scans it replaces used). At ~600k blocks
+         * those scans do not finish; the map makes every lookup O(1). */
+        u32 map_size = 64;
+        while (map_size < (u32)ctx->num_blocks * 2u) map_size *= 2;
+        u32 map_mask = map_size - 1;
+        BlockIndexMap* block_map = malloc(map_size * sizeof(BlockIndexMap));
+        for (u32 i = 0; i < map_size; i++) block_map[i].value = -1;
+        for (int i = 0; i < ctx->num_blocks; i++)
+            block_map_insert(block_map, map_mask, ctx->blocks[i].start, i);
 
         /* Build function entry set for O(1) lookup */
-        /* Use a simple sorted array + binary search */
+        /* Use a sorted array + binary search */
         u32* func_entries = malloc(ctx->num_functions * sizeof(u32));
         for (int i = 0; i < ctx->num_functions; i++)
             func_entries[i] = ctx->functions[i].entry;
         /* Sort for binary search */
-        for (int i = 0; i < ctx->num_functions - 1; i++) {
-            for (int j = i + 1; j < ctx->num_functions; j++) {
-                if (func_entries[i] > func_entries[j]) {
-                    u32 tmp = func_entries[i];
-                    func_entries[i] = func_entries[j];
-                    func_entries[j] = tmp;
-                }
-            }
-        }
+        qsort(func_entries, (size_t)ctx->num_functions, sizeof(u32), u32_cmp);
 
         /* For each function, DFS through successors and merge reachable blocks.
          * The inner loop over func->num_blocks naturally cascades because
-         * function_add_block appends to the end. */
+         * the merge appends to the end. */
         for (int fi = 0; fi < ctx->num_functions; fi++) {
             Function* func = &ctx->functions[fi];
+            memb_t* memb = memb_build(func->block_addrs, func->num_blocks);
 
             for (int bi = 0; bi < func->num_blocks; bi++) {
                 u32 block_addr = func->block_addrs[bi];
 
                 /* Find the block */
-                int blk_idx = -1;
-                for (int j = 0; j < ctx->num_blocks; j++) {
-                    if (ctx->blocks[j].start == block_addr) {
-                        blk_idx = j;
-                        break;
-                    }
-                }
+                int blk_idx = block_map_lookup(block_map, map_mask, block_addr);
                 if (blk_idx < 0) continue;
                 BasicBlock* blk = &ctx->blocks[blk_idx];
 
@@ -1285,24 +1391,11 @@ void analysis_run(AnalysisCtx* ctx) {
                     if (target == 0) continue;
 
                     /* Find target block */
-                    int target_idx = -1;
-                    for (int j = 0; j < ctx->num_blocks; j++) {
-                        if (ctx->blocks[j].start == target) {
-                            target_idx = j;
-                            break;
-                        }
-                    }
+                    int target_idx = block_map_lookup(block_map, map_mask, target);
                     if (target_idx < 0) continue;
 
-                    /* Already in our function? (block_owner records the first
-                     * owner only, so check membership itself) */
-                    if (block_owner[target_idx] == fi) continue;
-                    {
-                        bool have = false;
-                        for (int k = 0; k < func->num_blocks && !have; k++)
-                            have = func->block_addrs[k] == target;
-                        if (have) continue;
-                    }
+                    /* Already in our function? */
+                    if (memb_has(memb, target)) continue;
 
                     /* If target is a function entry, only merge if current block ends with BL/SWI */
                     {
@@ -1339,14 +1432,19 @@ void analysis_run(AnalysisCtx* ctx) {
                      * functions is emitted in both. Stealing left the other
                      * function with a hole (and its switch cases to the
                      * interpreter). */
-                    function_add_block(func, target);
-                    if (block_owner[target_idx] < 0) block_owner[target_idx] = fi;
+                    /* Append directly: membership was just checked through
+                     * the hash set, so function_add_block's dedup scan
+                     * (O(B)) would only re-confirm what we already know. */
+                    GROW(func->block_addrs, func->num_blocks, func->cap_blocks, u32);
+                    func->block_addrs[func->num_blocks++] = target;
+                    memb_insert(memb, target);
                     merged++;
                 }
             }
+            memb_free(memb);
         }
 
-        free(block_owner);
+        free(block_map);
         free(func_entries);
         printf("[analysis] Merged %d blocks in single pass\n", merged);
     }
