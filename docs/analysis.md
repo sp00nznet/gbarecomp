@@ -68,6 +68,9 @@ function entry when:
 - it points at unanalyzed bytes that follow a function end (`BX`, `POP {pc}`,
   `B`) within 12 bytes, allowing for padding and up to two literal-pool words.
   These are leaf functions with no `PUSH` prologue, which Phase 4 can't find.
+  With `--code-ranges`, only data may lie between that function end and the
+  target; otherwise the target is taken to be inside a function, and becomes
+  a late entry if its host is analyzed.
 
 The scan repeats until it finds nothing new. Pointers into code already
 analyzed are only registered after Phase 6 ("late entries"), so they get their
