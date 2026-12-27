@@ -108,6 +108,44 @@ static WorkItem queue_pop(AnalysisCtx* ctx) {
     return item;
 }
 
+/* ---- Phase 0: padding plug ---- */
+
+/* Filler (unused ROM space holding one repeated byte, such as 0xFF) is
+ * data. 0xFFFFFFFF decodes as an ARM SWI, which the ARM block loop follows
+ * to the next word, so a sweep that reaches 0xFF filler walks it word by
+ * word to its end. The Phase 4 prologue scan already rejects padding words (the
+ * 0x0000/0xFFFF/0xDEAD/0xBEEF check); sweeps in flight did not. Pre-mark
+ * every long run of one repeated byte CODE_DATA: is_visited() is then true
+ * across the run, so queue_push_ex and the block loops stop at its edge.
+ *
+ * Threshold: 64 identical bytes, i.e. 16 identical ARM words or 32
+ * identical Thumb halfwords in a row, which is assumed never to be code.
+ * Only whole halfwords inside the run are marked, so a halfword holding a
+ * byte from outside the run is left alone. */
+#define PADDING_RUN_MIN 64
+
+static void mark_padding_runs(AnalysisCtx* ctx) {
+    const u32 size = ctx->rom->size;
+    u32 off = 0;
+    int runs = 0;
+    u64 padded = 0;
+    while (off < size) {
+        u8 b = rom_read8(ctx->rom, GBA_ROM_START + off);
+        u32 start = off;
+        while (off < size && rom_read8(ctx->rom, GBA_ROM_START + off) == b)
+            off++;
+        if (off - start < PADDING_RUN_MIN) continue;
+        u32 lo = (start + 1u) & ~1u;   /* first whole halfword inside run */
+        for (u32 o = lo; o + 2u <= off; o += 2u) {
+            mark_code(ctx, GBA_ROM_START + o, CODE_DATA);
+            padded += 2;
+        }
+        runs++;
+    }
+    printf("[analysis] Phase 0: %d padding run(s), %llu byte(s) marked data\n",
+           runs, (unsigned long long)padded);
+}
+
 /* ---- Block management ---- */
 
 static BasicBlock* add_block(AnalysisCtx* ctx) {
@@ -998,6 +1036,9 @@ int analysis_load_entries(AnalysisCtx* ctx, const char* path) {
 }
 
 void analysis_run(AnalysisCtx* ctx) {
+    /* Phase 0 first: pad runs are data, so no sweep or entry queued below
+     * can decode them (see mark_padding_runs). */
+    mark_padding_runs(ctx);
     /* ROM header entry first, then the title's extra entries (function
      * pointers the descent can't see), in that order: queue order decides
      * which function a shared block is first attributed to. */
