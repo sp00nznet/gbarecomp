@@ -25,9 +25,9 @@ calls run natively and in the interpreter from the same state and are
 compared ([docs/conformance.md](docs/conformance.md)).
 
 Builds work with MSVC and, headless-only, on a clang-cl build farm without
-SDL2. Missing: audio output (the m4a driver runs, nothing is mixed out),
-mosaic in the PPU, recompiling RAM overlays, and the
-other items in [ROADMAP.md](ROADMAP.md).
+SDL2. Missing: audio playback (the APU mixes Direct Sound into a buffer
+nothing plays yet), the PSG sound channels, mosaic in the PPU, recompiling
+RAM overlays, and the other items in [ROADMAP.md](ROADMAP.md).
 
 ## Screenshots
 

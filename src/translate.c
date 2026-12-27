@@ -1970,6 +1970,7 @@ int translate_multi(const GbaRom* rom, const AnalysisCtx* analysis, const char* 
         fprintf(f, "    game_entry.c\n");
         fprintf(f, "    runtime.c\n");
         fprintf(f, "    display.c\n");
+        fprintf(f, "    apu.c\n");
         fprintf(f, "    unresolved.c\n");
         {
             int stubs_per_file = 200;
@@ -2041,7 +2042,7 @@ int translate_multi(const GbaRom* rom, const AnalysisCtx* analysis, const char* 
         snprintf(dst_path, sizeof(dst_path), "%s/gba", outdir);
         MKDIR(dst_path);
 
-        const char* sub_headers[] = { "types.h", "display.h", "gba_runtime.h", NULL };
+        const char* sub_headers[] = { "types.h", "display.h", "gba_runtime.h", "apu.h", NULL };
         for (int i = 0; sub_headers[i]; i++) {
             fin = NULL;
             const char* sub_paths[] = {
@@ -2068,7 +2069,7 @@ int translate_multi(const GbaRom* rom, const AnalysisCtx* analysis, const char* 
 
         /* Copy runtime.c and display.c so the generated project builds standalone
          * without manual file copies. */
-        const char* runtime_files[] = { "runtime.c", "display.c", NULL };
+        const char* runtime_files[] = { "runtime.c", "display.c", "apu.c", NULL };
         for (int i = 0; runtime_files[i]; i++) {
             const char* search[] = {
                 "src/%s", "../src/%s", "../../src/%s", NULL

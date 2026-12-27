@@ -24,6 +24,7 @@ versions follow SemVer once the first one is tagged.
 - `tools/conformance.py` fails on more failing functions than the baseline (`passed total`), not on fewer passes.
 
 ### Added
+- APU (`src/apu.c`): the two Direct Sound FIFOs, each popping a sample on an overflow of its SOUNDCNT_H timer and refilled 4 words at a time by DMA1/DMA2 in start timing 3, and a mixer writing 32768 Hz stereo int16 to a 4096-frame ring that `gba_apu_copy_out()` drains. Its state is part of the validator's machine state. The PSG registers are latched but the PSG channels are not emulated, and nothing plays the ring yet.
 - SWI logs carry the cycle counter, r0-r2 and lr, so matching calls on the build and the oracle show what the code between them cost; `ORACLE_WATCH=addr` prints a RAM byte each frame it changes, a game-flag timeline for placing input script presses. (#26)
 - SWI timelines for chasing timing drift: `GBA_SWI_LOG=from,to` in the runtime and `ORACLE_SWI=from,to` in `tools/oracle` print each BIOS call in those frames with its scanline. (#23)
 - Affine sprites: OAM rotation/scaling parameters, double-size boxes, sampled about the sprite centre as on hardware. Before, they were skipped. Advance Wars' results screen lost its "Victory!" title, score labels and rank medal. (#19)
