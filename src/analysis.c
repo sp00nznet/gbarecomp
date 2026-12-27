@@ -399,19 +399,16 @@ static bool thumb_is_block_end(const ThumbInsn* insn) {
  * pool words aren't checked (they're arbitrary data), so this is a heuristic;
  * an unanalyzed target that passes it is analyzed as a function entry.
  *
- * With a code-range map loaded (--code-ranges), the bytes between the end
- * instruction and `addr` must all be outside the map (CODE_DATA: padding,
- * literal pools). Anything else there is code, so `addr` is inside a
- * function, not at a new function boundary. Accepting it would queue the
- * interior address as a fresh entry in the same pass as its host; if it is
- * analyzed before the host's own flow reaches it, the host's block stops at
- * the now-visited address and the host loses its tail (Advance Wars 2: a data
- * word pointing 12 bytes past a BX, into an m4a sound-driver routine, cut off
- * that routine's track-volume tail and silenced in-game music). Rejected, the
- * pointer becomes a late entry once the host is analyzed, and Phase 7 gives
- * it its own copy without truncating the host. Without a map the bytes in
- * between are unclassified, so the check is skipped (the previous
- * behaviour). */
+ * With a code-range map loaded (--code-ranges), the halfwords between the
+ * end instruction and `addr` must all be outside the map (CODE_DATA). If any
+ * is inside it, `addr` is taken to be inside a function rather than at the
+ * start of one. Accepting such an address queues it as a fresh entry in the
+ * same pass as its host; if it is analyzed first, the host's block stops at
+ * the now-visited address, Phase 6 treats the fall-through as a tail call,
+ * and the host's emitted code ends there. Rejected, the address becomes a
+ * late entry if its host is analyzed, and Phase 7 gives it its own copy
+ * without truncating the host. Without a map the halfwords in between are
+ * unclassified, so the check is skipped (the previous behaviour). */
 static bool thumb_follows_function_end(const AnalysisCtx* ctx, u32 addr) {
     for (u32 back = 2; back <= 12; back += 2) {
         u32 prev = addr - back;
