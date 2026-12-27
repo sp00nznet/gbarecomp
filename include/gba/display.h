@@ -37,4 +37,25 @@ u16 display_get_keys(void);
 /* Shutdown SDL. */
 void display_shutdown(void);
 
+/* ---- Embedding API ----
+ * For hosts that drive the runtime themselves. Nothing here changes
+ * behaviour unless the host calls it. */
+
+/* Set the pressed keys (bit set = pressed, KEYINPUT bit order). KEYINPUT
+ * takes them, inverted, at the next VBlank. SDL input and an --input
+ * script also write this state. */
+void display_set_keys(u16 pressed);
+
+/* Headless: compose every frame, not only recorded/screenshot ones. */
+void display_force_render(void);
+
+/* The composed 240x160 frame, ARGB8888 (alpha 0xFF), row-major. Lines are
+ * drawn as the machine runs (headless: only with display_force_render or
+ * on recorded/screenshot frames); read it from the pace hook. */
+const u32* display_framebuf(void);
+
+/* Called from display_pace() once per VBlank, after the frame is complete,
+ * instead of the SDL_Delay pacing. */
+void display_set_pace_hook(void (*fn)(void));
+
 #endif

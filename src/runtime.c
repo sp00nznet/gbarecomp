@@ -2703,9 +2703,42 @@ static void sram_load(void) {
     }
 }
 
+/* ---- Embedding API: save accessors ----
+ *
+ * The cart's save as the .sav/.eep files hold it: the EEPROM's storage
+ * when an EEPROM was detected (what eeprom_save writes), otherwise the
+ * first `backup_size` bytes of the SRAM/Flash buffer (what sram_save
+ * writes). The snapshot below carries the same bytes, since MachineState
+ * does not. */
+
+static u8* save_store(u32* len) {
+    if (eeprom.present) { *len = (u32)sizeof(eeprom.storage); return eeprom.storage; }
+    *len = backup_size;
+    return sram;
+}
+
+u32 gba_backup_size(void) { u32 n; save_store(&n); return n; }
+
+u32 gba_sram_copy_out(u8* dst, u32 cap) {
+    u32 n; u8* s = save_store(&n);
+    if (!s || !dst || cap < n) return 0;
+    memcpy(dst, s, n);
+    return n;
+}
+
+u32 gba_sram_copy_in(const u8* src, u32 len) {
+    u32 n; u8* s = save_store(&n);
+    if (!s || !src || len != n) return 0;
+    memcpy(s, src, n);
+    return n;
+}
+
 /* ---- Init/Shutdown ---- */
 
-void gba_init(const char* rom_path) {
+/* Shared by gba_init and gba_init_bytes. The ROM image is copied into
+ * rom_data. The .sav/.eep paths are derived from `save_base`; with NULL
+ * there are none, and sram_save/eeprom_save do nothing. */
+static void gba_init_core(const u8* rom, u32 len, const char* save_base) {
     if (getenv("GBA_VALIDATE")) g_validate = atoi(getenv("GBA_VALIDATE"));
     if (getenv("GBA_TRACE_UNWIND")) g_unwind_trace = atoi(getenv("GBA_TRACE_UNWIND"));
 
@@ -2718,28 +2751,22 @@ void gba_init(const char* rom_path) {
     oam     = calloc(1, 0x400);
     sram    = calloc(1, 0x20000);
 
-    /* Load ROM */
-    FILE* f = fopen(rom_path, "rb");
-    if (!f) {
-        fprintf(stderr, "[runtime] Cannot open ROM: %s\n", rom_path);
+    rom_size = len;
+    rom_data = malloc(rom_size ? rom_size : 1);
+    if (!rom_data) {
+        fprintf(stderr, "[runtime] Out of memory for ROM\n");
         exit(1);
     }
-    fseek(f, 0, SEEK_END);
-    rom_size = (u32)ftell(f);
-    fseek(f, 0, SEEK_SET);
-    rom_data = malloc(rom_size);
-    if (fread(rom_data, 1, rom_size, f) != rom_size) {
-        fprintf(stderr, "[runtime] Failed to read ROM\n");
-        exit(1);
-    }
-    fclose(f);
+    memcpy(rom_data, rom, rom_size);
 
     /* Set up SRAM save path */
-    strncpy(sram_path, rom_path, sizeof(sram_path) - 5);
-    sram_path[sizeof(sram_path) - 5] = '\0';
-    char* dot = strrchr(sram_path, '.');
-    if (dot) strcpy(dot, ".sav");
-    else strcat(sram_path, ".sav");
+    if (save_base) {
+        strncpy(sram_path, save_base, sizeof(sram_path) - 5);
+        sram_path[sizeof(sram_path) - 5] = '\0';
+        char* dot = strrchr(sram_path, '.');
+        if (dot) strcpy(dot, ".sav");
+        else strcat(sram_path, ".sav");
+    }
     flash_detect();
     if (flash.present) {
         backup_size = flash.large ? 0x20000 : 0x10000;
@@ -2749,8 +2776,8 @@ void gba_init(const char* rom_path) {
 
     /* Detect and set up EEPROM */
     eeprom_detect();
-    if (eeprom.present) {
-        strncpy(eeprom.path, rom_path, sizeof(eeprom.path) - 5);
+    if (eeprom.present && save_base) {
+        strncpy(eeprom.path, save_base, sizeof(eeprom.path) - 5);
         eeprom.path[sizeof(eeprom.path) - 5] = '\0';
         char* dot2 = strrchr(eeprom.path, '.');
         if (dot2) strcpy(dot2, ".eep");
@@ -2789,7 +2816,8 @@ void gba_init(const char* rom_path) {
     memset(timers, 0, sizeof(timers));
 
     fprintf(stderr, "[runtime] GBA static recomp runtime initialized\n");
-    fprintf(stderr, "[runtime] ROM: %u bytes (%s)\n", rom_size, rom_path);
+    fprintf(stderr, "[runtime] ROM: %u bytes (%s)\n", rom_size,
+            save_base ? save_base : "from memory");
     fflush(stderr);
 
     /* Initialize display */
@@ -2797,6 +2825,30 @@ void gba_init(const char* rom_path) {
         fprintf(stderr, "[runtime] Failed to initialize display\n");
         exit(1);
     }
+}
+
+void gba_init(const char* rom_path) {
+    /* Load ROM */
+    FILE* f = fopen(rom_path, "rb");
+    if (!f) {
+        fprintf(stderr, "[runtime] Cannot open ROM: %s\n", rom_path);
+        exit(1);
+    }
+    fseek(f, 0, SEEK_END);
+    long sz = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    u8* buf = (u8*)malloc(sz > 0 ? (size_t)sz : 1);
+    if (!buf || (sz > 0 && fread(buf, 1, (size_t)sz, f) != (size_t)sz)) {
+        fprintf(stderr, "[runtime] Failed to read ROM\n");
+        exit(1);
+    }
+    fclose(f);
+    gba_init_core(buf, (u32)sz, rom_path);
+    free(buf);
+}
+
+void gba_init_bytes(const u8* rom, u32 len) {
+    gba_init_core(rom, len, NULL);
 }
 
 u32 g_func_ring[4096];
@@ -2901,6 +2953,62 @@ static void state_load(const MachineState* s) {
     last_poll_cycle = s->last_poll_cycle;
     frame_count = s->frame_count;
     memcpy(timers, s->timers, sizeof(timers));
+}
+
+/* ---- Embedding API: snapshots ----
+ *
+ * [MachineState bytes][save bytes (gba_sram_copy_out's)][u32 format, LE].
+ * MachineState is what the validator saves and restores: memory, I/O
+ * registers, CPU registers and flags, the scheduler counters and timers.
+ * It is copied as laid out in memory, so a snapshot loads only into a
+ * build with the same layout; bump GBA_SNAPSHOT_FORMAT when it changes.
+ *
+ * Not included: the host call stack of the recompiled code (where the
+ * game is running), DMA address latches, Flash/EEPROM command state, the
+ * display's key and frame state, and other runtime statics such as in_irq
+ * and cycle_credit. A load reproduces the saved machine
+ * only when the game is at the same point in its code as when it was
+ * saved, for example both at the frame boundary of the same wait loop. */
+
+#define GBA_SNAPSHOT_FORMAT 1u
+
+u32 gba_snapshot_size(void) {
+    u32 n; save_store(&n);
+    return (u32)sizeof(MachineState) + n + 4u;
+}
+
+u32 gba_snapshot_save(u8* out, u32 cap) {
+    u32 n; const u8* save = save_store(&n);
+    const u32 need = (u32)sizeof(MachineState) + n + 4u;
+    if (!save || !out || cap < need) return 0;
+    static MachineState s;
+    state_save(&s);
+    u8* p = out;
+    memcpy(p, &s, sizeof(MachineState));
+    p += sizeof(MachineState);
+    memcpy(p, save, n);
+    p += n;
+    p[0] = (u8)(GBA_SNAPSHOT_FORMAT);
+    p[1] = (u8)(GBA_SNAPSHOT_FORMAT >> 8);
+    p[2] = (u8)(GBA_SNAPSHOT_FORMAT >> 16);
+    p[3] = (u8)(GBA_SNAPSHOT_FORMAT >> 24);
+    return need;
+}
+
+u32 gba_snapshot_load(const u8* in, u32 len) {
+    u32 n; u8* save = save_store(&n);
+    const u32 need = (u32)sizeof(MachineState) + n + 4u;
+    if (!save || !in || len != need) return 0;
+    if ((u8)in[need - 4] != (u8)(GBA_SNAPSHOT_FORMAT) ||
+        (u8)in[need - 3] != (u8)(GBA_SNAPSHOT_FORMAT >> 8) ||
+        (u8)in[need - 2] != (u8)(GBA_SNAPSHOT_FORMAT >> 16) ||
+        (u8)in[need - 1] != (u8)(GBA_SNAPSHOT_FORMAT >> 24))
+        return 0;
+    static MachineState s;
+    memcpy(&s, in, sizeof(MachineState));
+    state_load(&s);
+    memcpy(save, in + sizeof(MachineState), n);
+    return 1;
 }
 
 /* First differing byte in [a, a+n), skipping [skip_lo, skip_hi). -1 if none. */

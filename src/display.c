@@ -95,6 +95,9 @@ static FILE* s_input = NULL;     /* --input script: "<frame> <keymask hex>" line
 static long  s_next_input_frame = -1;
 static u16   s_next_input_keys = 0;
 
+static int s_force_render = 0;               /* display_force_render */
+static void (*s_pace_hook)(void) = NULL;     /* display_set_pace_hook */
+
 #ifdef _WIN32
 #define popen _popen
 #define pclose _pclose
@@ -362,7 +365,7 @@ void display_render_line(int y) {
     /* Headless, only the frames that are kept get drawn: recorded ones, and
      * the --screenshot frame (the last one before --frames, or any frame
      * when the shot is taken at exit). Drawing is half a headless run. */
-    if (s_headless && !s_record &&
+    if (s_headless && !s_record && !s_force_render &&
         !(s_shot_path && (!s_max_frames || s_frame_no + 1 >= s_max_frames)))
         return;
     u16 dispcnt = io_read16(REG_DISPCNT);
@@ -443,6 +446,7 @@ void display_render_line(int y) {
 int display_headless(void) { return s_headless; }
 
 void display_pace(void) {
+    if (s_pace_hook) { s_pace_hook(); return; }
 #ifndef GBA_NO_SDL
     if (!s_headless) SDL_Delay(16);
 #endif
@@ -641,6 +645,16 @@ u16 display_get_keys(void) {
     /* KEYINPUT is active-low: 0 = pressed, 1 = not pressed */
     return (u16)(~s_keys_pressed) & 0x03FF;
 }
+
+/* ---- Embedding API (display.h) ---- */
+
+void display_set_keys(u16 pressed) { s_keys_pressed = pressed; }
+
+void display_force_render(void) { s_force_render = 1; }
+
+const u32* display_framebuf(void) { return s_framebuf; }
+
+void display_set_pace_hook(void (*fn)(void)) { s_pace_hook = fn; }
 
 void display_shutdown(void) {
     if (s_shot_path && !(s_max_frames && s_frame_no >= s_max_frames)) write_bmp(s_shot_path);

@@ -255,4 +255,36 @@ void gba_run(void (*entry_func)(void));
 /* Shutdown */
 void gba_shutdown(void);
 
+/* ---- Embedding API ----
+ * For hosts that drive the runtime themselves. Nothing here runs unless the
+ * host calls it. */
+
+/* gba_init from a ROM image in memory (copied; the caller keeps `rom`).
+ * No .sav/.eep path is derived, so the runtime reads and writes no save
+ * files; use the save accessors below. */
+void gba_init_bytes(const u8* rom, u32 len);
+
+/* The cart's save as the .sav/.eep file holds it: the EEPROM's 8 KB when
+ * an EEPROM was detected, otherwise the first gba_backup_size() bytes of
+ * the SRAM/Flash buffer (0x10000, or 0x20000 for 1 Mbit Flash).
+ * gba_sram_copy_out: bytes written, 0 if dst is NULL or cap is too small.
+ * gba_sram_copy_in: bytes read, 0 (save unchanged) if len is not exactly
+ * gba_backup_size(). */
+u32 gba_backup_size(void);
+u32 gba_sram_copy_out(u8* dst, u32 cap);
+u32 gba_sram_copy_in(const u8* src, u32 len);
+
+/* Snapshots: [MachineState][save bytes][u32 format, LE], gba_snapshot_size()
+ * bytes. MachineState is the validator's machine state, copied as laid out
+ * in memory, so a snapshot loads only into a build with the same layout.
+ * It does not hold the host call stack of the recompiled code, DMA address
+ * latches, Flash/EEPROM command state, the display's key and frame state
+ * or some other runtime statics: a load is exact only at the same point in the game's code as the
+ * save (see runtime.c). save: bytes written, 0 if out is NULL or cap is
+ * too small. load: 1 restored, 0 refused (wrong length or format word; the
+ * machine is left as it was). */
+u32 gba_snapshot_size(void);
+u32 gba_snapshot_save(u8* out, u32 cap);
+u32 gba_snapshot_load(const u8* in, u32 len);
+
 #endif /* GBA_RUNTIME_H */
