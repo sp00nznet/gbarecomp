@@ -24,6 +24,7 @@ versions follow SemVer once the first one is tagged.
 - `tools/conformance.py` fails on more failing functions than the baseline (`passed total`), not on fewer passes.
 
 ### Added
+- Embedding API for hosts that run the machine themselves: `gba_init_bytes()` boots from a ROM image in memory and writes no save files; `gba_backup_size()`, `gba_sram_copy_out()` and `gba_sram_copy_in()` move the cart's save (SRAM, Flash or EEPROM); `gba_snapshot_save()`/`gba_snapshot_load()` store and restore the validator's machine state plus the save; `display_set_keys()`, `display_force_render()`, `display_framebuf()` and `display_set_pace_hook()` give input, every composed frame and a per-VBlank callback in place of the 60 Hz pacing.
 - SWI logs carry the cycle counter, r0-r2 and lr, so matching calls on the build and the oracle show what the code between them cost; `ORACLE_WATCH=addr` prints a RAM byte each frame it changes, a game-flag timeline for placing input script presses. (#26)
 - SWI timelines for chasing timing drift: `GBA_SWI_LOG=from,to` in the runtime and `ORACLE_SWI=from,to` in `tools/oracle` print each BIOS call in those frames with its scanline. (#23)
 - Affine sprites: OAM rotation/scaling parameters, double-size boxes, sampled about the sprite centre as on hardware. Before, they were skipped. Advance Wars' results screen lost its "Victory!" title, score labels and rank medal. (#19)
