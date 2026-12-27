@@ -467,6 +467,25 @@ static void analyze_thumb_block(AnalysisCtx* ctx, u32 start, Function* func) {
             return;
         }
 
+        /* A Thumb sweep must not run on into an ARM function. When the
+         * next address is a 4-byte-aligned ARM STMDB sp!, {...}
+         * (0xE92Dxxxx), end the Thumb block here and queue the address as
+         * CODE_ARM. Read as Thumb, the word's second halfword 0xE92D is
+         * undefined (THUMB_UNDEFINED), so valid Thumb flow never runs
+         * through it; the check can only misfire when the instruction at
+         * this address ends the flow and a 0xE92D data halfword follows. */
+        if (addr != start && addr % 4 == 0) {
+            u32 w = rom_read32(ctx->rom, addr);
+            if ((w & 0xFFFF0000u) == 0xE92D0000u) {
+                block->end = addr;
+                block->successors[0] = addr;
+                block->num_successors = 1;
+                queue_push(ctx, addr, CODE_ARM, addr, true);
+                if (func) function_add_block(func, block->start);
+                return;
+            }
+        }
+
         mark_code(ctx, addr, CODE_THUMB);
 
         u16 raw = rom_read16(ctx->rom, addr);
@@ -1167,7 +1186,15 @@ void analysis_run(AnalysisCtx* ctx) {
 
                 /* Find the block containing this target */
                 for (int j = 0; j < ctx->num_blocks; j++) {
-                    if (target > ctx->blocks[j].start && target < ctx->blocks[j].end) {
+                    /* Only split at an instruction boundary for the block's
+                     * mode (4 bytes from the block start for ARM, 2 for
+                     * Thumb). A Thumb branch into the middle of an ARM
+                     * instruction would otherwise cut the ARM block and
+                     * decode a misaligned ARM block from the halves of two
+                     * instructions. */
+                    u32 boundary = ctx->blocks[j].mode == CODE_ARM ? 4u : 2u;
+                    if (target > ctx->blocks[j].start && target < ctx->blocks[j].end &&
+                        (target - ctx->blocks[j].start) % boundary == 0) {
                         /* Target is mid-block - split it */
                         BasicBlock* new_blk = add_block(ctx);
                         BasicBlock* blk = &ctx->blocks[j];   /* add_block may move blocks */
@@ -1396,7 +1423,11 @@ void analysis_run(AnalysisCtx* ctx) {
             if (found_bi < 0) {
                 /* No block starts here - check if address falls within a block */
                 for (int j = 0; j < ctx->num_blocks; j++) {
-                    if (ctx->blocks[j].start < entry && entry < ctx->blocks[j].end) {
+                    /* Split only at an instruction boundary for the
+                     * block's mode, as in Phase 5 */
+                    u32 boundary = ctx->blocks[j].mode == CODE_ARM ? 4u : 2u;
+                    if (ctx->blocks[j].start < entry && entry < ctx->blocks[j].end &&
+                        (entry - ctx->blocks[j].start) % boundary == 0) {
                         /* Split this block at 'entry' */
                         BasicBlock* parent = &ctx->blocks[j];
                         BasicBlock new_blk = {0};
