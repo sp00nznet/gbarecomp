@@ -8,6 +8,7 @@ and why. Each item cost a debugging session on a real title (Advance Wars,
 
 | Phase | What | Why |
 |---|---|---|
+| 0 | With `--code-ranges`, mark every halfword outside the listed ranges as data | Keeps sweeps out of data that decodes as instructions. |
 | 1 | Recursive descent from the ROM header entry, then the title's `--entries` file | Ordinary control flow and direct calls. |
 | 2 | `BX Rn` resolved from a literal-pool `LDR Rn, =target` | Most indirect jumps in GCC/SDT code are this. |
 | 3 | ARM jump tables (`ADD pc, pc, Rn, LSL #2`, `LDR pc, [pc, Rn, LSL #2]`) | |

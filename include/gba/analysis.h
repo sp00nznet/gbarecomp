@@ -83,6 +83,13 @@ typedef struct AnalysisCtx {
     int num_extra_entries;
     int cap_extra_entries;
 
+    /* Optional code-range constraint (--code-ranges): sorted, disjoint
+     * [start, end) code addresses; every ROM halfword outside them is
+     * marked CODE_DATA before any sweep runs */
+    u32* code_range_start;
+    u32* code_range_end;
+    int num_code_ranges;
+
     /* Code pointers into already-analyzed code (Phase 4b), made functions
      * only after Phase 6 so they don't split their host */
     u32* late_entries;
@@ -117,6 +124,14 @@ void analysis_add_entry(AnalysisCtx* ctx, u32 addr, CodeType mode);
 /* Load extra entry points (one hex address per line, '#' comments) to be
  * queued after the ROM header entry. Returns the count, or -1 on error. */
 int analysis_load_entries(AnalysisCtx* ctx, const char* path);
+
+/* Load code ranges: [start, end) hex code-address pairs, one per line
+ * ('#' comments; bit 0 of start is ignored, as in --entries), sorted and
+ * overlap-checked. analysis_run's Phase 0 marks every ROM halfword outside
+ * these ranges CODE_DATA, so no sweep decodes anything outside them. Returns
+ * the range count, or -1 on a missing/malformed file. Without a range file
+ * analysis is unchanged. */
+int analysis_load_code_ranges(AnalysisCtx* ctx, const char* path);
 
 /* Look up the basic block containing an address. Returns NULL if not found. */
 BasicBlock* analysis_find_block(AnalysisCtx* ctx, u32 addr);

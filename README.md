@@ -84,14 +84,20 @@ distributed (see Legal).
 ```
 gbarecomp info <rom.gba>                         ROM header
 gbarecomp disasm <rom.gba> [--start A --count N --thumb|--arm]
-gbarecomp analyze <rom.gba> [--functions] [--detail A] [--entries file]
-gbarecomp translate <rom.gba> -o <dir> --multi [--entries file]
+gbarecomp analyze <rom.gba> [--functions] [--detail A] [--entries file] [--code-ranges file]
+gbarecomp translate <rom.gba> -o <dir> --multi [--entries file] [--code-ranges file]
 ```
 
 `--entries` takes the title's extra entry points, one hex address per line
 (`#` comments). Most titles need few or none: analysis finds jump tables,
 code pointers in ROM data and prologue-less leaf functions on its own
 ([docs/analysis.md](docs/analysis.md)).
+
+`--code-ranges` takes the ROM's code as `[start, end)` hex address pairs, one
+pair per line (`#` comments). Everything outside them is treated as data and
+never analyzed, so the ranges must include the code the header branches to
+and every routine that should be translated. Without it the whole ROM is
+analyzed.
 
 Every generated game takes the runtime flags in [docs/headless.md](docs/headless.md):
 `--headless`, `--record out.mp4`, `--frames N`, `--screenshot`, `--input`,

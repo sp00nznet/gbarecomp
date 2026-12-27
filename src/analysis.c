@@ -108,6 +108,40 @@ static WorkItem queue_pop(AnalysisCtx* ctx) {
     return item;
 }
 
+/* ---- Phase 0: code-range constraint (--code-ranges) ---- */
+
+/* Most data decodes as some ARM or Thumb instruction, so a sweep that runs
+ * off the end of code into data keeps going and turns the data into blocks
+ * of a function. When the caller supplies a map of the ROM's code
+ * (--code-ranges: [start, end) pairs), every ROM halfword outside the listed
+ * ranges is marked CODE_DATA here, before any sweep or entry is queued:
+ * is_visited() is then true across the data, so queue_push_ex, the block
+ * loops, the Phase 4 prologue scan and the Phase 4b pointer scan all stop at
+ * the code edge. Halfwords inside a listed range are left unmarked. Without
+ * a range file nothing is marked and analysis is unchanged. */
+static void mark_code_ranges(AnalysisCtx* ctx) {
+    if (ctx->num_code_ranges == 0) return;
+    const u32 size = ctx->rom->size;
+    int ri = 0;
+    u64 hw_marked = 0;
+    for (u32 off = 0; off + 2 <= size; off += 2) {
+        u32 addr = GBA_ROM_START + off;
+        /* Ranges are sorted and non-overlapping (load-time checked), so a
+         * single forward pointer decides membership for each halfword. */
+        while (ri < ctx->num_code_ranges && ctx->code_range_end[ri] <= addr)
+            ri++;
+        bool in_code = ri < ctx->num_code_ranges &&
+                       ctx->code_range_start[ri] <= addr;
+        if (!in_code) {
+            mark_code(ctx, addr, CODE_DATA);
+            hw_marked++;
+        }
+    }
+    printf("[analysis] Phase 0: %d code range(s), %llu of %llu halfword(s) marked data\n",
+           ctx->num_code_ranges, (unsigned long long)hw_marked,
+           (unsigned long long)(size / 2));
+}
+
 /* ---- Block management ---- */
 
 static BasicBlock* add_block(AnalysisCtx* ctx) {
@@ -971,6 +1005,8 @@ void analysis_free(AnalysisCtx* ctx) {
     free(ctx->jump_tables);
     free(ctx->extra_entries);
     free(ctx->late_entries);
+    free(ctx->code_range_start);
+    free(ctx->code_range_end);
 
     free(ctx->queue);
     free(ctx);
@@ -997,7 +1033,78 @@ int analysis_load_entries(AnalysisCtx* ctx, const char* path) {
     return ctx->num_extra_entries;
 }
 
+typedef struct { u32 start, end; } CodeRangePair;
+
+static int code_range_cmp(const void* a, const void* b) {
+    const CodeRangePair* x = a;
+    const CodeRangePair* y = b;
+    if (x->start != y->start) return (x->start < y->start) ? -1 : 1;
+    if (x->end != y->end) return (x->end < y->end) ? -1 : 1;
+    return 0;
+}
+
+int analysis_load_code_ranges(AnalysisCtx* ctx, const char* path) {
+    FILE* f = fopen(path, "r");
+    if (!f) return -1;
+    CodeRangePair* pairs = NULL;
+    int n = 0, cap = 0;
+    char line[256];
+    int lineno = 0;
+    while (fgets(line, sizeof(line), f)) {
+        lineno++;
+        char* p = line;
+        while (*p == ' ' || *p == '\t') p++;
+        if (*p == '#' || *p == '\n' || *p == '\r' || !*p) continue;
+        char* tok = NULL;
+        u32 start = (u32)strtoul(p, &tok, 16) & ~1u;   /* Thumb bit, as --entries */
+        if (tok == p || start < GBA_ROM_START) {
+            fprintf(stderr, "Error: %s:%d: bad code range (no/low start address)\n",
+                    path, lineno);
+            fclose(f); free(pairs); return -1;
+        }
+        p = tok;
+        while (*p == ' ' || *p == '\t') p++;
+        u32 end = (u32)strtoul(p, &tok, 16);
+        if (tok == p || end <= start) {
+            fprintf(stderr, "Error: %s:%d: bad code range (need end > start)\n",
+                    path, lineno);
+            fclose(f); free(pairs); return -1;
+        }
+        GROW(pairs, n, cap, CodeRangePair);
+        pairs[n].start = start;
+        pairs[n].end = end;
+        n++;
+    }
+    fclose(f);
+    if (n > 1) {
+        qsort(pairs, (size_t)n, sizeof(CodeRangePair), code_range_cmp);
+        for (int i = 1; i < n; i++) {
+            if (pairs[i].start < pairs[i - 1].end) {
+                fprintf(stderr, "Error: %s: code ranges %08X-%08X and %08X-%08X overlap\n",
+                        path, pairs[i - 1].start, pairs[i - 1].end,
+                        pairs[i].start, pairs[i].end);
+                free(pairs); return -1;
+            }
+        }
+    }
+    ctx->code_range_start = malloc(sizeof(u32) * (size_t)(n > 0 ? n : 1));
+    ctx->code_range_end = malloc(sizeof(u32) * (size_t)(n > 0 ? n : 1));
+    if (!ctx->code_range_start || !ctx->code_range_end) {
+        free(pairs); return -1;
+    }
+    for (int i = 0; i < n; i++) {
+        ctx->code_range_start[i] = pairs[i].start;
+        ctx->code_range_end[i] = pairs[i].end;
+    }
+    ctx->num_code_ranges = n;
+    free(pairs);
+    return n;
+}
+
 void analysis_run(AnalysisCtx* ctx) {
+    /* Phase 0: with a code-range file, everything outside the listed ranges
+     * is data, so no sweep or entry queued below can decode it. */
+    mark_code_ranges(ctx);
     /* ROM header entry first, then the title's extra entries (function
      * pointers the descent can't see), in that order: queue order decides
      * which function a shared block is first attributed to. */
