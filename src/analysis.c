@@ -60,6 +60,12 @@ static bool queue_empty(const AnalysisCtx* ctx) {
  * empty stub. Registered after Phase 6, like Phase 4b's pointers, so Phase 7
  * splits the host block and gives it its own copy. Bit 0 = Thumb. */
 static void late_entry(AnalysisCtx* ctx, u32 addr, CodeType mode) {
+    /* With a code-range map, data stays data: a call or pointer into it
+     * would only give Phase 7 an entry with no code to copy */
+    if (ctx->num_code_ranges > 0) {
+        u32 idx = addr_to_idx(addr);
+        if (idx < ctx->codemap_size && ctx->codemap[idx] == CODE_DATA) return;
+    }
     GROW(ctx->late_entries, ctx->num_late_entries, ctx->cap_late_entries, u32);
     ctx->late_entries[ctx->num_late_entries++] = addr | (mode == CODE_THUMB ? 1u : 0u);
 }
@@ -140,6 +146,24 @@ static void mark_code_ranges(AnalysisCtx* ctx) {
     printf("[analysis] Phase 0: %d code range(s), %llu of %llu halfword(s) marked data\n",
            ctx->num_code_ranges, (unsigned long long)hw_marked,
            (unsigned long long)(size / 2));
+}
+
+/* With a code-range map, a word that decoded code loads PC-relative is a
+ * literal-pool word, and is marked CODE_DATA if no sweep has decoded it yet.
+ * A map can list pools as code (one derived from an earlier analysis holds
+ * every pool that analysis decoded as instructions). Then a sweep that runs
+ * on into the pool, or a Phase 4b pointer aimed at it, decodes the constant
+ * as instructions, and Phase 7 copies them into whatever function gets the
+ * address as a late entry. Bytes already decoded are left alone, so code
+ * analyzed earlier is never taken back. Without a map nothing is marked. */
+static void mark_literal_word(AnalysisCtx* ctx, u32 pool) {
+    if (ctx->num_code_ranges == 0 || (pool & 3) || !addr_in_rom(ctx, pool + 2)) return;
+    u32 idx = addr_to_idx(pool);
+    u8 lo = ctx->codemap[idx], hi = ctx->codemap[idx + 1];
+    if (lo == CODE_ARM || lo == CODE_THUMB || hi == CODE_ARM || hi == CODE_THUMB) return;
+    if (lo == CODE_DATA && hi == CODE_DATA) return;     /* outside the map */
+    ctx->codemap[idx] = ctx->codemap[idx + 1] = CODE_DATA;
+    ctx->literal_words++;
 }
 
 /* ---- Block management ---- */
@@ -227,6 +251,9 @@ static void analyze_arm_block(AnalysisCtx* ctx, u32 start, Function* func) {
         u32 raw = rom_read32(ctx->rom, addr);
         ArmInsn insn = arm_decode(raw);
         ctx->arm_insn_count++;
+        if (insn.type == ARM_LDR && insn.rn == REG_PC && !insn.i && insn.p &&
+            !insn.w && !insn.b)                 /* LDR rd, [pc, #imm] */
+            mark_literal_word(ctx, insn.u ? addr + 8 + insn.imm : addr + 8 - insn.imm);
 
         if (arm_is_block_end(&insn)) {
             block->end = addr + 4;
@@ -526,6 +553,8 @@ static void analyze_thumb_block(AnalysisCtx* ctx, u32 start, Function* func) {
         u16 raw = rom_read16(ctx->rom, addr);
         ThumbInsn insn = thumb_decode(raw);
         ctx->thumb_insn_count++;
+        if (insn.type == THUMB_PC_REL_LOAD)     /* LDR rd, [pc, #imm] */
+            mark_literal_word(ctx, ((addr + 4) & ~3u) + insn.imm);
 
         /* Handle BL prefix (first half) - not a block end, just save the offset */
         if (insn.type == THUMB_LONG_BRANCH && !insn.is_suffix) {
@@ -1279,6 +1308,9 @@ void analysis_run(AnalysisCtx* ctx) {
                pass + 1, added, queued);
         if (added == 0) break;
     }
+    if (ctx->num_code_ranges > 0)
+        printf("[analysis] %u literal-pool word(s) inside the code ranges marked data\n",
+               ctx->literal_words);
 
     /* Phase 5: Split blocks at branch targets that land mid-block.
      * If a branch targets address X, and X is inside block [A, B) where A < X < B,

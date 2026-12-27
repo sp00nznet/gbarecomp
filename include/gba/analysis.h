@@ -89,6 +89,7 @@ typedef struct AnalysisCtx {
     u32* code_range_start;
     u32* code_range_end;
     int num_code_ranges;
+    u32 literal_words;      /* pool words marked CODE_DATA under a map */
 
     /* Code pointers into already-analyzed code (Phase 4b), made functions
      * only after Phase 6 so they don't split their host */
