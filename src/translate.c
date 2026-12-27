@@ -1227,12 +1227,12 @@ void translate_function(TranslateCtx* ctx, const Function* func) {
         "#elif defined(__clang__)\n"
         "__attribute__((optnone))\n"
         "#elif defined(__GNUC__)\n"
-        /* Caveats: the attribute applies to this function only - it cannot
-         * stop the rest of the TU being optimized, and gcc may still run
-         * passes the -O0 switch would not disable. Harmless here: these
-         * functions are huge and standalone, worst case is a slow compile.
-         * clang ignores gcc's optimize attribute (hence the optnone branch,
-         * clang >= 9); older compilers get neither and compile as before. */
+        /* The attribute covers this function only; the rest of the TU is
+         * still optimized. gcc's optimize attribute is not a full -O0 (its
+         * manual says some options may have no effect per function), so the
+         * worst case is a slower compile. clang has no optimize attribute;
+         * optnone is its equivalent, hence the separate branch. Other
+         * compilers get neither and compile as before. */
         "__attribute__((optimize(\"O0\")))\n"
         "#endif\n");
     emit_raw(ctx, "void func_%08X(void) {\n", func->entry);
