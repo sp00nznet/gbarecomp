@@ -48,6 +48,12 @@ void translate_all(TranslateCtx* ctx);
  * Returns number of files created, or -1 on error. */
 int translate_multi(const GbaRom* rom, const AnalysisCtx* analysis, const char* outdir);
 
+/* Byte budget for funcs_*.c packing in translate_multi (bytes; 0 = the legacy
+ * fixed per-file function count). Set from the CLI (--func-file-mb) before
+ * calling translate_multi. Packing is source-neutral (identical emitted C per
+ * function) but not object-neutral; see the note in translate.c. */
+extern long long g_func_file_budget;
+
 /* Translate a single ARM instruction to C statements. */
 void translate_arm_insn(TranslateCtx* ctx, const ArmInsn* insn, u32 addr);
 
