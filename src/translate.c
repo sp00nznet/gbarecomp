@@ -1479,21 +1479,17 @@ int translate_multi(const GbaRom* rom, const AnalysisCtx* analysis, const char* 
     int funcs_per_file = 100;
     /* Budget packing (--func-file-mb): when func_budget > 0 the function files are
      * packed at function boundaries under a byte budget instead of the fixed
-     * per-file count. Source-neutral: translate_function is self-contained per
-     * call (it resets indent, local_blocks, num_local_blocks and setjmp_resume
-     * before returning) and function names are address-based (func_%08X), so
-     * each function's emitted C is identical wherever it lands. Not
-     * object-neutral, though: gcc inlines the cpu_* header helpers
-     * TU-dependently, so the linked binary differs from the legacy split's.
-     * Semantics are unaffected: Advance Wars lockstep conformance is identical.
-     * The point is compile cost:
-     * gcc -O1 time is superlinear in TU size (Advance Wars 2's largest funcs
-     * TU, 633 MB, had not finished after 17 minutes), so files are capped at the budget and the
-     * work spreads across many small TUs. Functions are never split — one
-     * larger than the budget gets a file of its own, so the largest function
-     * is the floor on file size. The unresolved.c scan enumerates
-     * funcs_%03d.c by index up to 999, so the budget must keep the file count
-     * below 999 (>=16 MB is safe for an 11 GB tree). */
+     * per-file count. Each function's emitted C is the same wherever it lands:
+     * translate_function resets the per-function state it uses (indent,
+     * local_blocks, num_local_blocks, setjmp_resume) and names are
+     * address-based (func_%08X). Only the file boundaries change.
+     * The point is compile cost: gcc -O1 time grows faster than linearly with
+     * TU size (Advance Wars 2's largest legacy funcs TU, 633 MB, had not
+     * finished after 17 minutes), so files are capped at the budget and the
+     * work spreads across many small TUs. Functions are never split; one
+     * larger than the budget gets a file of its own. The unresolved.c scan
+     * below only opens funcs_000.c to funcs_998.c, so the budget must keep
+     * the file count at or below 999. */
     const long long func_budget = g_func_file_budget;
     int num_func_files;
     if (func_budget > 0) {
@@ -1583,11 +1579,10 @@ int translate_multi(const GbaRom* rom, const AnalysisCtx* analysis, const char* 
     /* 2. Write function files (funcs_000.c, funcs_001.c, ...) */
     if (func_budget > 0) {
         /* Streaming budget pack: each function is emitted into a tmpfile
-         * (C89-portable — the toolkit builds with MSVC too, which lacks
-         * open_memstream) and appended to the current file unless the byte
-         * budget or the funcs_per_file cap forces the next one. A fresh
-         * TranslateCtx per function emits exactly what the shared per-file
-         * ctx emits: translate_function resets every field it touches. */
+         * (standard C; MSVC has no open_memstream) and appended to the
+         * current file unless the byte budget or the funcs_per_file cap
+         * forces the next one. A fresh TranslateCtx per function emits
+         * what the shared per-file ctx emits (see above). */
         int file_idx = 0;
         int f_count = 0;
         long long f_bytes = 0;
