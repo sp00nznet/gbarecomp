@@ -4,6 +4,380 @@
 #include <string.h>
 #include <stdarg.h>
 
+/* ---- Saved-LR returns (BX through a register that holds the entry LR) ----
+ *
+ * Code that keeps the caller's return address in a scratch register across
+ * calls (`MOV r12, lr` ... `BL x` ... `BX r12`; the m4a sound driver in
+ * Advance Wars 2 does this) returns to its caller through that BX. The
+ * THUMB_BX/ARM_BX translation recognises BX lr, POP+BX and MOV lr,pc+BX,
+ * but not this shape, and falls through to `cpu_bx(rN); return;`, the
+ * call-dispatch path. cpu_bx only dispatches function entry addresses, so
+ * a mid-function return address misses bx_table and falls into the ROM
+ * interpreter, which runs the caller's continuation and leaves a
+ * mismatched g_ret; the caller's RECOMP_CALLED then unwinds the whole C
+ * stack (Advance Wars 2's main loop returned at frame 48).
+ *
+ * scan_saved_lr_returns is a forward must-dataflow over the function's
+ * blocks. The state is the set of registers that hold the LR the function
+ * was entered with: {lr} at the entry, empty at a longjmp landing. An
+ * unconditional MOV rN, lr adds rN if lr is in the set and removes it
+ * otherwise; any other write to a register removes it; a call (BL, or a
+ * PC write right after MOV lr, pc) also removes r0-r3 and lr. Where paths
+ * join the sets are intersected. A BX rN (other than BX lr) is a return
+ * when rN is in the set on every path from the entry to that BX. The
+ * edges are the blocks' recorded successors, the targets of their branch
+ * instructions and jump tables, and the next block in emission order (the
+ * generated C runs into it when a block ends without a goto or return), so
+ * they include every way the emitted function moves between its labels.
+ *
+ * Callees are not analysed. Under the AAPCS a callee may change r0-r3,
+ * r12 and lr; a call removes r0-r3 and lr but keeps r12. The idiom above
+ * depends on the callee preserving r12 (compiled code never keeps a value
+ * in r12 across a call), so code that has it is code written against that
+ * assumption. A callee that did change r12 would turn what is today a
+ * cpu_bx dispatch into a return to an address the caller does not expect. */
+
+/* The block whose start == addr, or NULL. Blocks are sorted by start before
+ * translation; on duplicate starts the first in array order wins, like the
+ * linear scans elsewhere in this file. */
+static const BasicBlock* saved_lr_find_block(const AnalysisCtx* an, u32 addr) {
+    int lo = 0, hi = an->num_blocks - 1, found = -1;
+    while (lo <= hi) {
+        int mid = (lo + hi) / 2;
+        u32 s = an->blocks[mid].start;
+        if (s == addr) { found = mid; break; }
+        if (s < addr) lo = mid + 1;
+        else hi = mid - 1;
+    }
+    if (found < 0) return NULL;
+    while (found > 0 && an->blocks[found - 1].start == addr) found--;
+    return &an->blocks[found];
+}
+
+/* Registers written by a Thumb instruction (bits 0..15). */
+static u32 thumb_writes_mask(const ThumbInsn* insn) {
+    u32 m = 0;
+    switch (insn->type) {
+    case THUMB_MOVE_SHIFTED:
+    case THUMB_ADD_SUB:
+        m |= 1u << insn->rd;
+        break;
+    case THUMB_MOV_CMP_ADD_SUB_IMM:
+        /* the decoder keeps the op in alu_op (CMP as THUMB_ALU_CMP);
+         * CMP writes no register */
+        if (insn->alu_op != THUMB_ALU_CMP) m |= 1u << insn->rd;
+        break;
+    case THUMB_ALU_OPS:
+        /* TST/CMP/CMN only set flags; every other ALU op writes Rd */
+        if (insn->alu_op != THUMB_ALU_TST && insn->alu_op != THUMB_ALU_CMP &&
+            insn->alu_op != THUMB_ALU_CMN)
+            m |= 1u << insn->rd;
+        break;
+    case THUMB_HI_REG_OPS:
+        if (insn->hi_op == THUMB_HI_ADD || insn->hi_op == THUMB_HI_MOV) {
+            if (insn->rd == REG_PC) m |= 1u << REG_PC;
+            else m |= 1u << insn->rd;
+        }
+        break;
+    case THUMB_BX:
+        m |= 1u << REG_PC;
+        break;
+    case THUMB_PC_REL_LOAD:
+    case THUMB_LOAD_ADDR:
+        m |= 1u << insn->rd;
+        break;
+    case THUMB_LOAD_STORE_REG:
+    case THUMB_LOAD_STORE_SIGN:
+    case THUMB_LOAD_STORE_IMM:
+    case THUMB_LOAD_STORE_HALF:
+    case THUMB_SP_REL_LOAD_STORE:
+        if (insn->is_load) m |= 1u << insn->rd;
+        break;
+    case THUMB_ADD_SP:
+        m |= 1u << REG_SP;
+        break;
+    case THUMB_PUSH_POP:
+        m |= 1u << REG_SP;
+        if (insn->is_load) {
+            for (int i = 0; i < 8; i++)
+                if (insn->rlist & (1u << i)) m |= 1u << i;
+            if (insn->pc_or_lr) m |= 1u << REG_PC;
+        }
+        break;
+    case THUMB_MULTI_LOAD_STORE:
+        m |= 1u << insn->rs;   /* base register write-back */
+        if (insn->is_load) {
+            for (int i = 0; i < 8; i++)
+                if (insn->rlist & (1u << i)) m |= 1u << i;
+        }
+        break;
+    case THUMB_SWI:
+        /* BIOS SWI results land in the argument/return registers */
+        m |= (1u << REG_R0) | (1u << REG_R1) | (1u << REG_R2) | (1u << REG_R3);
+        break;
+    case THUMB_COND_BRANCH:
+    case THUMB_BRANCH:
+    case THUMB_LONG_BRANCH:
+    case THUMB_UNDEFINED:
+        break;
+    default:
+        break;
+    }
+    return m;
+}
+
+/* Registers written by an ARM instruction (bits 0..15). */
+static u32 arm_writes_mask(const ArmInsn* insn) {
+    u32 m = 0;
+    switch (insn->type) {
+    case ARM_AND: case ARM_EOR: case ARM_SUB: case ARM_RSB:
+    case ARM_ADD: case ARM_ADC: case ARM_SBC: case ARM_RSC:
+    case ARM_ORR: case ARM_MOV: case ARM_BIC: case ARM_MVN:
+        m |= 1u << insn->rd;
+        break;
+    case ARM_TST: case ARM_TEQ: case ARM_CMP: case ARM_CMN:
+        break;   /* flags only */
+    case ARM_MUL: case ARM_MLA:
+        m |= 1u << insn->rd;
+        break;
+    case ARM_UMULL: case ARM_UMLAL: case ARM_SMULL: case ARM_SMLAL:
+        m |= (1u << insn->rd) | (1u << insn->rn);  /* RdLo / RdHi */
+        break;
+    case ARM_B:
+        break;
+    case ARM_BL:
+        m |= 1u << REG_LR;
+        break;
+    case ARM_BX:
+        m |= 1u << REG_PC;
+        break;
+    case ARM_LDR: case ARM_LDRH: case ARM_LDRSB: case ARM_LDRSH:
+        m |= 1u << insn->rd;
+        /* LDR updates the base register with write-back, and the emitted
+         * post-indexed form always updates it */
+        if (insn->type == ARM_LDR && (!insn->p || insn->w))
+            m |= 1u << insn->rn;
+        break;
+    case ARM_STR:
+        if (!insn->p || insn->w) m |= 1u << insn->rn;
+        break;
+    case ARM_STRH:
+        break;   /* emitted halfword stores never write the base back */
+    case ARM_LDM:
+        for (int i = 0; i < 16; i++)
+            if (insn->reg_list & (1u << i)) m |= 1u << i;
+        if (insn->w) m |= 1u << insn->rn;
+        break;
+    case ARM_STM:
+        if (insn->w) m |= 1u << insn->rn;
+        break;
+    case ARM_SWP: case ARM_SWPB:
+        m |= 1u << insn->rd;
+        break;
+    case ARM_MRS:
+        m |= 1u << insn->rd;
+        break;
+    case ARM_MSR:
+        break;
+    case ARM_SWI:
+        m |= (1u << REG_R0) | (1u << REG_R1) | (1u << REG_R2) | (1u << REG_R3);
+        break;
+    case ARM_UNDEFINED:
+        break;
+    default:
+        break;
+    }
+    return m;
+}
+
+/* Registers a call may change, as far as this scan assumes (see above) */
+#define SAVED_LR_CALL_CLOBBER (0xFu | (1u << REG_LR))
+
+typedef struct { u32* v; int n, cap; } SavedLrList;
+
+static void saved_lr_list_add(SavedLrList* l, u32 x) {
+    if (l->n == l->cap) {
+        l->cap = l->cap ? l->cap * 2 : 16;
+        l->v = (u32*)realloc(l->v, (size_t)l->cap * sizeof(u32));
+    }
+    l->v[l->n++] = x;
+}
+
+static int saved_lr_cmp(const void* a, const void* b) {
+    u32 x = *(const u32*)a, y = *(const u32*)b;
+    return x < y ? -1 : x > y;
+}
+
+/* Index of addr in the function's sorted, duplicate-free block list, or -1 */
+static int saved_lr_local_index(const u32* blocks, int nblocks, u32 addr) {
+    int lo = 0, hi = nblocks - 1;
+    while (lo <= hi) {
+        int mid = (lo + hi) / 2;
+        if (blocks[mid] == addr) return mid;
+        if (blocks[mid] < addr) lo = mid + 1;
+        else hi = mid - 1;
+    }
+    return -1;
+}
+
+/* Run one block from state s (bit n = rn holds the entry LR) and return
+ * the state at its end. With `ret`/`other` set, note each BX rN (rN != lr)
+ * in `ret` when rN holds the entry LR there, else in `other`. With
+ * `targets` set, collect the targets of the block's branch instructions. */
+static u32 saved_lr_walk(const TranslateCtx* ctx, const BasicBlock* bb, u32 s,
+                         SavedLrList* ret, SavedLrList* other, SavedLrList* targets) {
+    if (bb->mode == CODE_ARM) {
+        for (u32 addr = bb->start; addr < bb->end; addr += 4) {
+            ArmInsn insn = arm_decode(rom_read32(ctx->rom, addr));
+            bool after_mov_lr_pc = addr >= 4 && rom_read32(ctx->rom, addr - 4) == 0xE1A0E00Fu;
+            if (ret && insn.type == ARM_BX && insn.rm != REG_LR) {
+                if ((s & (1u << insn.rm)) && !after_mov_lr_pc) saved_lr_list_add(ret, addr);
+                else saved_lr_list_add(other, addr);
+            }
+            if (targets && insn.type == ARM_B)
+                saved_lr_list_add(targets, addr + 8 + (u32)insn.branch_offset);
+            if (insn.type == ARM_MOV && insn.cond == COND_AL &&
+                insn.rd != REG_PC && insn.rd != REG_LR && !insn.i &&
+                insn.rm == REG_LR && insn.shift_type == SHIFT_LSL &&
+                insn.shift_amount == 0 && !insn.shift_reg) {
+                if (s & (1u << REG_LR)) s |= 1u << insn.rd;
+                else s &= ~(1u << insn.rd);
+            } else if (insn.type == ARM_BL) {
+                s &= ~SAVED_LR_CALL_CLOBBER;
+            } else {
+                u32 w = arm_writes_mask(&insn);
+                if ((w & (1u << REG_PC)) && after_mov_lr_pc) w |= SAVED_LR_CALL_CLOBBER;
+                s &= ~w;
+            }
+        }
+    } else {
+        for (u32 addr = bb->start; addr < bb->end; addr += 2) {
+            ThumbInsn insn = thumb_decode(rom_read16(ctx->rom, addr));
+            bool after_mov_lr_pc = addr >= 2 && rom_read16(ctx->rom, addr - 2) == 0x46FE;
+            if (ret && insn.type == THUMB_BX && insn.rs != REG_LR) {
+                if ((s & (1u << insn.rs)) && !after_mov_lr_pc) saved_lr_list_add(ret, addr);
+                else saved_lr_list_add(other, addr);
+            }
+            if (targets && (insn.type == THUMB_COND_BRANCH || insn.type == THUMB_BRANCH))
+                saved_lr_list_add(targets, addr + 4 + (u32)insn.offset);
+            if (insn.type == THUMB_HI_REG_OPS && insn.hi_op == THUMB_HI_MOV &&
+                insn.rd != REG_PC && insn.rd != REG_LR && insn.rs == REG_LR) {
+                if (s & (1u << REG_LR)) s |= 1u << insn.rd;
+                else s &= ~(1u << insn.rd);
+            } else if (insn.type == THUMB_LONG_BRANCH) {
+                /* both halves write LR; the second one makes the call */
+                s &= insn.is_suffix ? ~SAVED_LR_CALL_CLOBBER : ~(1u << REG_LR);
+            } else {
+                u32 w = thumb_writes_mask(&insn);
+                if ((w & (1u << REG_PC)) && after_mov_lr_pc) w |= SAVED_LR_CALL_CLOBBER;
+                s &= ~w;
+            }
+        }
+    }
+    return s;
+}
+
+/* Fill ctx->saved_lr_bx with the sorted addresses of the BX instructions
+ * that return through a register holding the entry LR (see above). Needs
+ * ctx->setjmp_resume. `blocks` is the sorted, duplicate-free block list. */
+static void scan_saved_lr_returns(TranslateCtx* ctx, const u32* blocks, int nblocks, u32 entry) {
+    ctx->saved_lr_bx = NULL;
+    ctx->num_saved_lr_bx = 0;
+    int e = saved_lr_local_index(blocks, nblocks, entry);
+    if (e < 0) return;   /* the C body then starts at another block: no claim */
+
+    const BasicBlock** bbs = (const BasicBlock**)malloc((size_t)nblocks * sizeof(*bbs));
+    u32* in = (u32*)malloc((size_t)nblocks * sizeof(u32));
+    bool* seen = (bool*)calloc((size_t)nblocks, sizeof(bool));
+    bool* queued = (bool*)calloc((size_t)nblocks, sizeof(bool));
+    int* work = (int*)malloc((size_t)nblocks * sizeof(int));
+    int nwork = 0;
+    for (int i = 0; i < nblocks; i++) bbs[i] = saved_lr_find_block(ctx->analysis, blocks[i]);
+
+    /* Seeds: the entry with {lr}; a longjmp landing with nothing known */
+    int resume = ctx->setjmp_resume
+        ? saved_lr_local_index(blocks, nblocks, ctx->setjmp_resume & ~1u) : -1;
+    in[e] = e == resume ? 0 : 1u << REG_LR;
+    seen[e] = queued[e] = true;
+    work[nwork++] = e;
+    if (resume >= 0 && resume != e) {
+        in[resume] = 0;
+        seen[resume] = queued[resume] = true;
+        work[nwork++] = resume;
+    }
+
+    /* The jump tables whose branch lies in this function's address span */
+    SavedLrList jts = {0}, targets = {0};
+    u32 lo = 0xFFFFFFFFu, hi = 0;
+    for (int i = 0; i < nblocks; i++)
+        if (bbs[i]) {
+            if (bbs[i]->start < lo) lo = bbs[i]->start;
+            if (bbs[i]->end > hi) hi = bbs[i]->end;
+        }
+    for (int t = 0; t < ctx->analysis->num_jump_tables; t++)
+        if (ctx->analysis->jump_tables[t].branch_addr >= lo &&
+            ctx->analysis->jump_tables[t].branch_addr < hi)
+            saved_lr_list_add(&jts, (u32)t);
+
+    while (nwork > 0) {
+        int i = work[--nwork];
+        queued[i] = false;
+        if (!bbs[i]) continue;
+        targets.n = 0;
+        u32 out = saved_lr_walk(ctx, bbs[i], in[i], NULL, NULL, &targets);
+        for (int s = 0; s < bbs[i]->num_successors; s++)
+            saved_lr_list_add(&targets, bbs[i]->successors[s]);
+        for (int t = 0; t < jts.n; t++) {
+            const JumpTable* jt = &ctx->analysis->jump_tables[jts.v[t]];
+            if (jt->branch_addr < bbs[i]->start || jt->branch_addr >= bbs[i]->end) continue;
+            for (int k = 0; k < jt->num_entries; k++) saved_lr_list_add(&targets, jt->targets[k]);
+        }
+        for (int k = -1; k < targets.n; k++) {
+            int j = k < 0 ? (i + 1 < nblocks ? i + 1 : -1)
+                          : saved_lr_local_index(blocks, nblocks, targets.v[k]);
+            if (j < 0) continue;
+            u32 nv = seen[j] ? in[j] & out : out;
+            if (seen[j] && nv == in[j]) continue;
+            in[j] = nv;
+            seen[j] = true;
+            if (!queued[j]) { queued[j] = true; work[nwork++] = j; }
+        }
+    }
+
+    /* A BX counts only if every copy of it (blocks can overlap) qualifies;
+     * blocks no path reaches are noted with nothing known */
+    SavedLrList ret = {0}, other = {0};
+    for (int i = 0; i < nblocks; i++)
+        if (bbs[i]) saved_lr_walk(ctx, bbs[i], seen[i] ? in[i] : 0, &ret, &other, NULL);
+    if (ret.n > 1) qsort(ret.v, (size_t)ret.n, sizeof(u32), saved_lr_cmp);
+    if (other.n > 1) qsort(other.v, (size_t)other.n, sizeof(u32), saved_lr_cmp);
+    int n = 0;
+    for (int i = 0, o = 0; i < ret.n; i++) {
+        while (o < other.n && other.v[o] < ret.v[i]) o++;
+        if (o < other.n && other.v[o] == ret.v[i]) continue;
+        if (n > 0 && ret.v[n - 1] == ret.v[i]) continue;
+        ret.v[n++] = ret.v[i];
+    }
+    if (n > 0) {
+        ctx->saved_lr_bx = ret.v;
+        ctx->num_saved_lr_bx = n;
+    } else {
+        free(ret.v);
+    }
+    free(other.v);
+    free(targets.v);
+    free(jts.v);
+    free(work);
+    free(queued);
+    free(seen);
+    free(in);
+    free(bbs);
+}
+
+/* Is the BX at addr a saved-LR return (see scan_saved_lr_returns)? */
+static bool is_saved_lr_return(const TranslateCtx* ctx, u32 addr) {
+    return saved_lr_local_index(ctx->saved_lr_bx, ctx->num_saved_lr_bx, addr) >= 0;
+}
 /* ---- Goto target validation ---- */
 
 /* Check if target address is a block owned by the current function */
@@ -494,6 +868,10 @@ void translate_arm_insn(TranslateCtx* ctx, const ArmInsn* insn, u32 addr) {
         begin_cond(ctx, insn->cond);
         if (insn->rm == REG_LR) {
             emit(ctx, "RECOMP_RETURN(r[14]); /* BX LR */");
+        } else if (is_saved_lr_return(ctx, addr)) {
+            /* rN holds the entry LR on every path here: a return */
+            emit(ctx, "r[15] = %s; RECOMP_RETURN(%s); /* saved-lr return */",
+                 reg_c(insn->rm), reg_c(insn->rm));
         } else if (addr >= 4 && rom_read32(ctx->rom, addr - 4) == 0xE1A0E00Fu) {
             /* MOV lr, pc; BX rN: an indirect call that comes back here */
             emit(ctx, "g_ret = 0; cpu_bx(%s); /* call via MOV lr, pc */", reg_c(insn->rm));
@@ -961,6 +1339,10 @@ void translate_thumb_insn(TranslateCtx* ctx, const ThumbInsn* insn, u32 addr) {
                  * caller, but not always (see RECOMP_RETURN) */
                 emit(ctx, "r[15] = %s; RECOMP_RETURN(%s); /* POP+BX return */",
                      reg_c((u8)insn->rs), reg_c((u8)insn->rs));
+            } else if (is_saved_lr_return(ctx, addr)) {
+                /* rN holds the entry LR on every path here: a return */
+                emit(ctx, "r[15] = %s; RECOMP_RETURN(%s); /* saved-lr return */",
+                     reg_c((u8)insn->rs), reg_c((u8)insn->rs));
             } else if (addr >= 2 && rom_read16(ctx->rom, addr - 2) == 0x46FE) {
                 /* MOV lr, pc; BX rN: an indirect call that comes back here */
                 emit(ctx, "g_ret = 0; cpu_bx(%s); /* call via MOV lr, pc */", reg_c((u8)insn->rs));
@@ -1277,6 +1659,10 @@ void translate_function(TranslateCtx* ctx, const Function* func) {
             break;
         }
 
+    /* BX instructions that return through a register holding the entry LR
+     * (MOV rN, lr on every path to them): returns, not cpu_bx dispatch */
+    scan_saved_lr_returns(ctx, sorted_blocks, nblocks, func->entry);
+
     /* Blocks are emitted in address order, so a function that also owns code
      * below its entry (merged predecessors, Phase 7 copies) must jump to the
      * entry first or it would start running at its lowest block */
@@ -1376,6 +1762,9 @@ void translate_function(TranslateCtx* ctx, const Function* func) {
     ctx->indent = 0;
     ctx->local_blocks = NULL;
     ctx->num_local_blocks = 0;
+    free(ctx->saved_lr_bx);
+    ctx->saved_lr_bx = NULL;
+    ctx->num_saved_lr_bx = 0;
     free(sorted_blocks);
     emit_raw(ctx, "}\n");
     if (huge) emit_raw(ctx, "#ifdef _MSC_VER\n#pragma optimize(\"\", on)\n#endif\n");
