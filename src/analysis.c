@@ -467,6 +467,31 @@ static void analyze_thumb_block(AnalysisCtx* ctx, u32 start, Function* func) {
             return;
         }
 
+        /* A Thumb sweep must not decode across into an ARM function body:
+         * ARM-mode functions can begin right after Thumb code (startup ARM
+         * code beside the ARM library entry, m4a ARM routines beside their
+         * Thumb callers). When the next address is a 4-byte-aligned ARM
+         * prologue (STMDB sp!, {...}), end the Thumb block here and queue
+         * the address as CODE_ARM so the routine is decoded 4-byte-aligned.
+         * Without this, the Thumb sweep decodes the ARM PUSH 0xE92D00F0 as a
+         * bogus 16-bit LSL plus an undefined 0xE92D, and branches decoded
+         * from the bytes that follow land in unrelated code (Advance Wars 2:
+         * the ARM entry at 0x08000234 was decoded as Thumb, leading to a
+         * crash). Valid Thumb code never matches: the mask requires the
+         * second halfword to be 0xE92D, which thumb_decode treats as
+         * THUMB_UNDEFINED. */
+        if (addr != start && addr % 4 == 0) {
+            u32 w = rom_read32(ctx->rom, addr);
+            if ((w & 0xFFFF0000u) == 0xE92D0000u) {
+                block->end = addr;
+                block->successors[0] = addr;
+                block->num_successors = 1;
+                queue_push(ctx, addr, CODE_ARM, addr, true);
+                if (func) function_add_block(func, block->start);
+                return;
+            }
+        }
+
         mark_code(ctx, addr, CODE_THUMB);
 
         u16 raw = rom_read16(ctx->rom, addr);
@@ -1167,7 +1192,20 @@ void analysis_run(AnalysisCtx* ctx) {
 
                 /* Find the block containing this target */
                 for (int j = 0; j < ctx->num_blocks; j++) {
-                    if (target > ctx->blocks[j].start && target < ctx->blocks[j].end) {
+                    /* Only split at an instruction boundary for the block's
+                     * mode: ARM instructions are 4-byte aligned relative to
+                     * the block start, Thumb halfwords 2-byte. A Thumb-derived
+                     * target landing mid-ARM (Advance Wars 2: 0x0800044E
+                     * inside the ARM routine at 0x0800043C, from a bogus
+                     * Thumb branch in misdecoded startup code) would
+                     * otherwise split the ARM block into a misaligned ARM
+                     * block whose decode reads partial ROM words and writes
+                     * LR with garbage AND instructions, corrupting the
+                     * routine's return. Block-boundary targets are
+                     * unaffected. */
+                    u32 boundary = ctx->blocks[j].mode == CODE_ARM ? 4u : 2u;
+                    if (target > ctx->blocks[j].start && target < ctx->blocks[j].end &&
+                        (target - ctx->blocks[j].start) % boundary == 0) {
                         /* Target is mid-block - split it */
                         BasicBlock* new_blk = add_block(ctx);
                         BasicBlock* blk = &ctx->blocks[j];   /* add_block may move blocks */
@@ -1396,7 +1434,15 @@ void analysis_run(AnalysisCtx* ctx) {
             if (found_bi < 0) {
                 /* No block starts here - check if address falls within a block */
                 for (int j = 0; j < ctx->num_blocks; j++) {
-                    if (ctx->blocks[j].start < entry && entry < ctx->blocks[j].end) {
+                    /* An entry landing mid-block only splits the block when it
+                     * sits on an instruction boundary for the block's mode
+                     * (4-byte for ARM, 2-byte for Thumb); a misaligned bogus
+                     * entry would otherwise manufacture a misaligned ARM block
+                     * whose decoded instructions read partial ROM words (the
+                     * 0x0800044E case above). */
+                    u32 boundary = ctx->blocks[j].mode == CODE_ARM ? 4u : 2u;
+                    if (ctx->blocks[j].start < entry && entry < ctx->blocks[j].end &&
+                        (entry - ctx->blocks[j].start) % boundary == 0) {
                         /* Split this block at 'entry' */
                         BasicBlock* parent = &ctx->blocks[j];
                         BasicBlock new_blk = {0};
