@@ -28,10 +28,16 @@ static void print_usage(const char* prog) {
     fprintf(stderr, "  --multi           Write a buildable multi-file project into -o <dir>\n");
     fprintf(stderr, "\nAnalyze/translate options:\n");
     fprintf(stderr, "  --entries <file>  Extra entry points, one hex address per line\n");
+    fprintf(stderr, "  --code-ranges <file>  Code address ranges, [start, end) hex pairs one per\n");
+    fprintf(stderr, "                    line; every ROM halfword outside them is data\n");
 }
 
 /* --entries <file>: the title's extra entry points (any command that analyzes) */
 static const char* g_entries_path = NULL;
+
+/* --code-ranges <file>: the ROM's code ranges; everything outside them is
+ * treated as data (any command that analyzes) */
+static const char* g_code_ranges_path = NULL;
 
 static AnalysisCtx* create_analysis(const GbaRom* rom) {
     AnalysisCtx* ctx = analysis_create(rom);
@@ -42,6 +48,14 @@ static AnalysisCtx* create_analysis(const GbaRom* rom) {
             exit(1);
         }
         printf("Loaded %d extra entry points from %s\n", n, g_entries_path);
+    }
+    if (g_code_ranges_path) {
+        int n = analysis_load_code_ranges(ctx, g_code_ranges_path);
+        if (n < 0) {
+            fprintf(stderr, "Error: cannot read code-ranges file '%s'\n", g_code_ranges_path);
+            exit(1);
+        }
+        printf("Loaded %d code range(s) from %s\n", n, g_code_ranges_path);
     }
     return ctx;
 }
@@ -242,8 +256,10 @@ int main(int argc, char* argv[]) {
         return 1;
     }
 
-    for (int i = 3; i + 1 < argc; i++)
+    for (int i = 3; i + 1 < argc; i++) {
         if (strcmp(argv[i], "--entries") == 0) g_entries_path = argv[i + 1];
+        if (strcmp(argv[i], "--code-ranges") == 0) g_code_ranges_path = argv[i + 1];
+    }
 
     const char* command = argv[1];
     const char* rom_path = argv[2];
