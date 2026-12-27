@@ -70,7 +70,8 @@ function entry when:
   These are leaf functions with no `PUSH` prologue, which Phase 4 can't find.
   With `--code-ranges`, only data may lie between that function end and the
   target; otherwise the target is taken to be inside a function, and becomes
-  a late entry if its host is analyzed.
+  a late entry if its host is analyzed. A target on a `0x0000` halfword, the
+  fill before a word-aligned literal pool, is not analyzed fresh either.
 
 The scan repeats until it finds nothing new. Pointers into code already
 analyzed are only registered after Phase 6 ("late entries"), so they get their
@@ -82,6 +83,25 @@ Wars: 456 functions found fresh, 596 late entries. Before this, dozens of ROM
 routines ran in the interpreter every frame, and one of them, entered
 mid-function, popped its native caller's return address and carried on
 interpreting the caller.
+
+## With a code-range map
+
+A map tells the analyzer where code is, but one derived from an earlier
+analysis also lists every literal pool that analysis decoded as instructions.
+With `--code-ranges`:
+
+- A word that decoded code loads PC-relative (`LDR rd, [pc, #imm]`, Thumb or
+  ARM) is marked data if no sweep has decoded it yet. Sweeps stop at it,
+  Phase 4b skips pointers to it, and a call or pointer into data no longer
+  becomes a late entry. Bytes already decoded are not taken back, so a pool
+  that was decoded before the load that names it stays code.
+- `B` and `Bcond` targets and conditional fall-throughs are analyzed as part
+  of the function whose block branches. Without a map they go to the most
+  recently created function at or below the target, often an unrelated one,
+  and Phase 6 then copies everything reachable from there into it as dead
+  code.
+
+Without a map none of this runs.
 
 ## Function entry and block order
 
