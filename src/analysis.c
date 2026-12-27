@@ -110,19 +110,15 @@ static WorkItem queue_pop(AnalysisCtx* ctx) {
 
 /* ---- Phase 0: code-range constraint (--code-ranges) ---- */
 
-/* Data regions that are not uniform filler still decode as valid ARM/Thumb
- * (no-op words, data words and sparse code interleaved), so an in-flight
- * sweep that reaches one keeps going and builds a monster function out of
- * data (Advance Wars 2: a 277k-line function spanning 0x08015774-0x084A5502,
- * and a 144k-line one whose entry sits inside a data region). Heuristics
- * cannot tell those regions from code; a map of the ROM's code can. When the
- * caller supplies one (--code-ranges: [start, end) pairs, e.g. derived from a
- * decompilation's function map and link layout), every ROM halfword outside
- * the listed ranges is marked CODE_DATA here, before any sweep or entry is
- * queued: is_visited() is then true across the data, so queue_push_ex, the
- * block loops, the Phase-4 prologue scan and the Phase-4b pointer scan all
- * stop at the code edge. Every byte inside a listed range stays decodable.
- * Without a range file nothing is marked and analysis is unchanged. */
+/* Most data decodes as some ARM or Thumb instruction, so a sweep that runs
+ * off the end of code into data keeps going and turns the data into blocks
+ * of a function. When the caller supplies a map of the ROM's code
+ * (--code-ranges: [start, end) pairs), every ROM halfword outside the listed
+ * ranges is marked CODE_DATA here, before any sweep or entry is queued:
+ * is_visited() is then true across the data, so queue_push_ex, the block
+ * loops, the Phase 4 prologue scan and the Phase 4b pointer scan all stop at
+ * the code edge. Halfwords inside a listed range are left unmarked. Without
+ * a range file nothing is marked and analysis is unchanged. */
 static void mark_code_ranges(AnalysisCtx* ctx) {
     if (ctx->num_code_ranges == 0) return;
     const u32 size = ctx->rom->size;
@@ -401,38 +397,15 @@ static bool thumb_is_block_end(const ThumbInsn* insn) {
  * alignment padding and up to two literal-pool words. Used to vet code
  * pointers found in data before analyzing code nothing else reaches. The
  * pool words aren't checked (they're arbitrary data), so this is a heuristic;
- * an unanalyzed target that passes it is analyzed as a function entry.
- *
- * With a code-range map loaded (--code-ranges), the bytes between the end
- * instruction and `addr` must all be outside the map (CODE_DATA: padding,
- * literal pools). Anything else there is code, so `addr` is inside a
- * function, not at a new function boundary. Accepting it would queue the
- * interior address as a fresh entry in the same pass as its host; if it is
- * analyzed before the host's own flow reaches it, the host's block stops at
- * the now-visited address and the host loses its tail (Advance Wars 2: a data
- * word pointing 12 bytes past a BX, into an m4a sound-driver routine, cut off
- * that routine's track-volume tail and silenced in-game music). Rejected, the
- * pointer becomes a late entry once the host is analyzed, and Phase 7 gives
- * it its own copy without truncating the host. Without a map the bytes in
- * between are unclassified, so the check is skipped (the previous
- * behaviour). */
+ * an unanalyzed target that passes it is analyzed as a function entry. */
 static bool thumb_follows_function_end(const AnalysisCtx* ctx, u32 addr) {
     for (u32 back = 2; back <= 12; back += 2) {
         u32 prev = addr - back;
         if (prev < GBA_ROM_START) return false;
         u16 hw = rom_read16(ctx->rom, prev);
-        if ((hw & 0xFF87) == 0x4700 ||                     /* BX Rs */
-            (hw & 0xFF00) == 0xBD00 ||                     /* POP {.., pc} */
-            (hw & 0xF800) == 0xE000) {                     /* B label */
-            if (ctx->num_code_ranges > 0) {
-                for (u32 x = prev + 2; x < addr; x += 2) {
-                    u32 idx = addr_to_idx(x);
-                    if (idx >= ctx->codemap_size || ctx->codemap[idx] != CODE_DATA)
-                        return false;
-                }
-            }
-            return true;
-        }
+        if ((hw & 0xFF87) == 0x4700) return true;          /* BX Rs */
+        if ((hw & 0xFF00) == 0xBD00) return true;          /* POP {.., pc} */
+        if ((hw & 0xF800) == 0xE000) return true;          /* B label */
     }
     return false;
 }
@@ -1083,7 +1056,7 @@ int analysis_load_code_ranges(AnalysisCtx* ctx, const char* path) {
         while (*p == ' ' || *p == '\t') p++;
         if (*p == '#' || *p == '\n' || *p == '\r' || !*p) continue;
         char* tok = NULL;
-        u32 start = (u32)strtoul(p, &tok, 16);
+        u32 start = (u32)strtoul(p, &tok, 16) & ~1u;   /* Thumb bit, as --entries */
         if (tok == p || start < GBA_ROM_START) {
             fprintf(stderr, "Error: %s:%d: bad code range (no/low start address)\n",
                     path, lineno);
@@ -1107,13 +1080,13 @@ int analysis_load_code_ranges(AnalysisCtx* ctx, const char* path) {
         qsort(pairs, (size_t)n, sizeof(CodeRangePair), code_range_cmp);
         for (int i = 1; i < n; i++) {
             if (pairs[i].start < pairs[i - 1].end) {
-                fprintf(stderr, "Error: %s: code ranges %d and %d overlap - malformed input\n",
-                        path, i, i + 1);
+                fprintf(stderr, "Error: %s: code ranges %08X-%08X and %08X-%08X overlap\n",
+                        path, pairs[i - 1].start, pairs[i - 1].end,
+                        pairs[i].start, pairs[i].end);
                 free(pairs); return -1;
             }
         }
     }
-    ctx->cap_code_ranges = n;
     ctx->code_range_start = malloc(sizeof(u32) * (size_t)(n > 0 ? n : 1));
     ctx->code_range_end = malloc(sizeof(u32) * (size_t)(n > 0 ? n : 1));
     if (!ctx->code_range_start || !ctx->code_range_end) {
