@@ -110,22 +110,18 @@ static WorkItem queue_pop(AnalysisCtx* ctx) {
 
 /* ---- Phase 0: padding plug ---- */
 
-/* Unfilled cartridge space is a sea of one repeated byte (0xFF on most
- * media, 0x00 on some). 0xFFFFFFFF decodes as ARM SWI, and the SWI handler
- * continues execution after the call, so any sweep that enters the sea
- * marches word-by-word to ROM-end, absorbing megabytes of unreachable
- * padding into "functions" (Advance Wars 2: the final 1.9MB became ~223 monster
- * functions of 16-41MB of C, about half the generated tree, with zero
- * references from real code). The entry scan already rejects padding words
- * (the 0x0000/0xFFFF/0xDEAD/0xBEEF check); in-flight sweeps did not.
- * Pre-mark every long run of one repeated byte CODE_DATA: is_visited() is
- * then true across the run, so queue_push_ex and the block loops stop at
- * its edge instead of entering it.
+/* Filler (unused ROM space holding one repeated byte, such as 0xFF) is
+ * data. 0xFFFFFFFF decodes as an ARM SWI, which the ARM block loop follows
+ * to the next word, so a sweep that reaches 0xFF filler walks it word by
+ * word to its end. The Phase 4 prologue scan already rejects padding words (the
+ * 0x0000/0xFFFF/0xDEAD/0xBEEF check); sweeps in flight did not. Pre-mark
+ * every long run of one repeated byte CODE_DATA: is_visited() is then true
+ * across the run, so queue_push_ex and the block loops stop at its edge.
  *
- * Threshold: 64 consecutive identical bytes - 16 identical 32-bit ARM words
- * or 32 identical Thumb halfwords. No real function body contains that;
- * every filler region does. Only whole halfwords fully inside the run are
- * marked, so the code byte next to a run is never touched. */
+ * Threshold: 64 identical bytes, i.e. 16 identical ARM words or 32
+ * identical Thumb halfwords in a row, which is assumed never to be code.
+ * Only whole halfwords inside the run are marked, so a halfword holding a
+ * byte from outside the run is left alone. */
 #define PADDING_RUN_MIN 64
 
 static void mark_padding_runs(AnalysisCtx* ctx) {
@@ -140,10 +136,11 @@ static void mark_padding_runs(AnalysisCtx* ctx) {
             off++;
         if (off - start < PADDING_RUN_MIN) continue;
         u32 lo = (start + 1u) & ~1u;   /* first whole halfword inside run */
-        for (u32 o = lo; o + 2u <= off; o += 2u)
+        for (u32 o = lo; o + 2u <= off; o += 2u) {
             mark_code(ctx, GBA_ROM_START + o, CODE_DATA);
+            padded += 2;
+        }
         runs++;
-        padded += off - start;
     }
     printf("[analysis] Phase 0: %d padding run(s), %llu byte(s) marked data\n",
            runs, (unsigned long long)padded);
