@@ -20,6 +20,12 @@ typedef struct {
     /* Continuation of this function's setjmp call (0 = none): a longjmp
      * comes back there from wherever the function is, see emit_called */
     u32 setjmp_resume;
+    /* Sorted addresses of the current function's BX instructions that
+     * return through a register holding the entry LR (MOV rN, lr on every
+     * path to them, see scan_saved_lr_returns): emitted as returns, not
+     * cpu_bx dispatch */
+    u32* saved_lr_bx;
+    int num_saved_lr_bx;
 } TranslateCtx;
 
 /* Create a translator context. `out` is the output file to write C code to. */
