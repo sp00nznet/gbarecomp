@@ -108,6 +108,47 @@ static WorkItem queue_pop(AnalysisCtx* ctx) {
     return item;
 }
 
+/* ---- Phase 0: padding plug ---- */
+
+/* Unfilled cartridge space is a sea of one repeated byte (0xFF on most
+ * media, 0x00 on some). 0xFFFFFFFF decodes as ARM SWI, and the SWI handler
+ * continues execution after the call, so any sweep that enters the sea
+ * marches word-by-word to ROM-end, absorbing megabytes of unreachable
+ * padding into "functions" (Advance Wars 2: the final 1.9MB became ~223 monster
+ * functions of 16-41MB of C, about half the generated tree, with zero
+ * references from real code). The entry scan already rejects padding words
+ * (the 0x0000/0xFFFF/0xDEAD/0xBEEF check); in-flight sweeps did not.
+ * Pre-mark every long run of one repeated byte CODE_DATA: is_visited() is
+ * then true across the run, so queue_push_ex and the block loops stop at
+ * its edge instead of entering it.
+ *
+ * Threshold: 64 consecutive identical bytes - 16 identical 32-bit ARM words
+ * or 32 identical Thumb halfwords. No real function body contains that;
+ * every filler region does. Only whole halfwords fully inside the run are
+ * marked, so the code byte next to a run is never touched. */
+#define PADDING_RUN_MIN 64
+
+static void mark_padding_runs(AnalysisCtx* ctx) {
+    const u32 size = ctx->rom->size;
+    u32 off = 0;
+    int runs = 0;
+    u64 padded = 0;
+    while (off < size) {
+        u8 b = rom_read8(ctx->rom, GBA_ROM_START + off);
+        u32 start = off;
+        while (off < size && rom_read8(ctx->rom, GBA_ROM_START + off) == b)
+            off++;
+        if (off - start < PADDING_RUN_MIN) continue;
+        u32 lo = (start + 1u) & ~1u;   /* first whole halfword inside run */
+        for (u32 o = lo; o + 2u <= off; o += 2u)
+            mark_code(ctx, GBA_ROM_START + o, CODE_DATA);
+        runs++;
+        padded += off - start;
+    }
+    printf("[analysis] Phase 0: %d padding run(s), %llu byte(s) marked data\n",
+           runs, (unsigned long long)padded);
+}
+
 /* ---- Block management ---- */
 
 static BasicBlock* add_block(AnalysisCtx* ctx) {
@@ -998,6 +1039,9 @@ int analysis_load_entries(AnalysisCtx* ctx, const char* path) {
 }
 
 void analysis_run(AnalysisCtx* ctx) {
+    /* Phase 0 first: pad runs are data, so no sweep or entry queued below
+     * can decode them (see mark_padding_runs). */
+    mark_padding_runs(ctx);
     /* ROM header entry first, then the title's extra entries (function
      * pointers the descent can't see), in that order: queue order decides
      * which function a shared block is first attributed to. */
