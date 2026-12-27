@@ -11,8 +11,8 @@
   source at its RAM address would make every routine native.
 - **Noreturn detection** beyond `SWI 0` (panic routines), so more
   fall-throughs into another function's code can become tail calls.
-- **Audio.** The m4a mixer now runs, but the runtime has no output: Direct
-  Sound FIFOs and the PSG channels are silent.
+- **Audio.** The APU mixes Direct Sound into a ring (`gba_apu_copy_out`),
+  but nothing plays it, and the PSG channels are silent.
 - **PPU completeness.** Mosaic, mode 5.
 - **Setup.cmd quick start** for game repos, per the house rules.
 - **netlab recipe** so builds and QA run on the farm.

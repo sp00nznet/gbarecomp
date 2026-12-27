@@ -16,6 +16,7 @@
 
 #include "gba/gba_runtime.h"
 #include "gba/display.h"
+#include "gba/apu.h"
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -364,6 +365,10 @@ static void dma_trigger_vblank(void);
 static void dma_trigger_hblank(void);
 static void check_interrupts(void);
 static void io_write_hook(u32 offset, u32 value, int size);
+static int apu_timer_stepping;   /* re-entrancy guard: APU timer-overflow hook */
+static int apu_timer_frozen(void);
+static bool dma_sound_armed(int channel);
+static void dma_sound_transfer(int channel);
 
 /* ---- Timer Hardware ---- */
 
@@ -393,6 +398,24 @@ static HWTimer timers[4] = {0};
 /* Timer overflow: increment counter, check for cascade/IRQ */
 static void timer_overflow(int idx) {
     timers[idx].counter = timers[idx].reload;
+
+    /* Direct Sound: the FIFOs attached to this timer pop a sample, after
+     * their sound DMA refills any that hold fewer than 4 words (mGBA's
+     * order). Skipped while validating, and on an overflow that happens
+     * inside the refill itself (its bus accesses charge cycles, which
+     * re-enter advance_cycles -> timer_tick -> timer_overflow). */
+    if (idx < 2 && !apu_timer_frozen()) {
+        apu_timer_stepping = 1;
+        for (int f = 0; f < 2; f++) {
+            if (apu_fifo_tracks_timer(f, idx)) {
+                int ch = (int)apu_fifo_dma_source(f);
+                if (ch > 0 && apu_fifo_level(f) < 4u && dma_sound_armed(ch))
+                    dma_sound_transfer(ch);
+            }
+        }
+        apu_timer_overflow(idx);
+        apu_timer_stepping = 0;
+    }
 
     /* Fire timer IRQ if enabled */
     if (timers[idx].control & (1 << 6)) {
@@ -574,10 +597,52 @@ static void dma_trigger_hblank(void) {
     }
 }
 
+/* ---- Sound DMA (start timing 3 on DMA1/DMA2) ----
+ * Each request moves 4 x 32-bit words to the FIFO: destination fixed, word
+ * count and width ignored, source stepping 4 bytes in the programmed
+ * direction (as mGBA's GBAAudioScheduleFifoDma sets it up). Repeat and
+ * IRQ follow dma_transfer. */
+static bool dma_sound_armed(int channel) {
+    u16 cnt_hi = io_read16(DMA_CNT_H(channel));
+    return (channel == 1 || channel == 2) &&
+           (cnt_hi & (1 << 15)) && ((cnt_hi >> 12) & 3) == 3;
+}
+
+static void dma_sound_transfer(int channel) {
+    u32 src = dma_src_latch[channel];
+    u32 dst = dma_dst_latch[channel];
+    u16 cnt_hi = io_read16(DMA_CNT_H(channel));
+    int src_ctrl = (cnt_hi >> 7) & 3;
+    u32 saved_mode = bus_mode;
+    bus_mode = BUS_DMA;
+    for (int i = 0; i < 4; i++) {
+        u32 val = bus_read32(src);
+        bus_write32(dst, val);
+        if (src_ctrl == 0) src += 4;
+        else if (src_ctrl == 1) src -= 4;
+        /* src_ctrl 2: fixed */
+    }
+    bus_mode = saved_mode;
+    dma_src_latch[channel] = src;
+
+    if (!(cnt_hi & (1 << 9))) {   /* no repeat: one request, then off */
+        cnt_hi &= ~(1u << 15);
+        io_write16(DMA_CNT_H(channel), cnt_hi);
+    }
+    if (cnt_hi & (1 << 14)) {
+        u16 if_val = io_read16(0x202);
+        if_val |= (u16)(1 << (8 + channel));
+        io_write16(0x202, if_val);
+    }
+}
+
 /* ---- Interrupt Delivery ---- */
 
 static bool in_irq = false;
 static int g_validating;   /* lockstep validation in progress (see recomp_validate) */
+static int apu_stepping;   /* inside apu_step */
+
+static int apu_timer_frozen(void) { return g_validating || apu_timer_stepping; }
 static void func_ring_dump(void);
 static void hist_dump(void);
 extern int g_hist_on;
@@ -651,6 +716,13 @@ static void advance_cycles(u32 cycles) {
      * interrupt we're holding off) is abandoned, not compared */
     if (g_validating && (s32)(cycle_counter - validate_deadline) > 0)
         longjmp(validate_jmp, 1);
+
+    /* Sound output, not while validating (like the display) */
+    if (!g_validating && !apu_stepping) {
+        apu_stepping = 1;
+        apu_step(cycles);
+        apu_stepping = 0;
+    }
 
     /* Tick timers */
     timer_tick(cycles);
@@ -895,7 +967,11 @@ void cpu_fetches(u32 n) {
 
 /* Dispatches side effects when the game writes to I/O registers. */
 static void io_write_hook(u32 offset, u32 value, int size) {
-    (void)value; (void)size;
+    /* Sound registers (apu.c); nothing below handles this range */
+    if (offset >= 0x60 && offset <= 0xAF) {
+        apu_write(offset, value, size);
+        return;
+    }
 
     /* DMA control writes */
     for (int ch = 0; ch < 4; ch++) {
@@ -905,6 +981,13 @@ static void io_write_hook(u32 offset, u32 value, int size) {
             if (cnt_hi & (1 << 15)) {
                 dma_enable(ch);
                 dma_execute(ch);
+                /* Sound DMA: becomes the refill source of the FIFO it
+                 * points at, run from timer_overflow */
+                u32 dst = dma_dst_latch[ch];
+                if ((ch == 1 || ch == 2) && ((cnt_hi >> 12) & 3) == 3) {
+                    if (dst >= 0x40000A0u && dst <= 0x40000A3u) apu_link_dma(0, (u32)ch);
+                    else if (dst >= 0x40000A4u && dst <= 0x40000A7u) apu_link_dma(1, (u32)ch);
+                }
             }
         }
     }
@@ -2651,7 +2734,7 @@ void cpu_undefined(u32 insn) {
 void ppu_render_scanline(void) { /* PPU is frame-based via display.c */ }
 bool ppu_in_vblank(void) { return scanline >= VISIBLE_SCANLINES; }
 bool ppu_in_hblank(void) { return scanline_cycles >= HBLANK_START_CYCLE; }
-void apu_step(u32 cycles) { (void)cycles; /* Audio stub - future work */ }
+/* apu_step is in apu.c */
 void dma_check(void) { /* DMAs are triggered by io_write_hook */ }
 void timer_step(u32 cycles) { timer_tick(cycles); }
 void irq_check(void) { check_interrupts(); }
@@ -2788,6 +2871,8 @@ void gba_init(const char* rom_path) {
     /* Initialize timer state */
     memset(timers, 0, sizeof(timers));
 
+    apu_init();
+
     fprintf(stderr, "[runtime] GBA static recomp runtime initialized\n");
     fprintf(stderr, "[runtime] ROM: %u bytes (%s)\n", rom_size, rom_path);
     fflush(stderr);
@@ -2875,6 +2960,7 @@ typedef struct {
     u32 r[16]; bool n, z, c, v; u32 cpsr, spsr;
     u32 cycle_counter, scanline, scanline_cycles, hblank_done, last_poll_cycle, frame_count;
     HWTimer timers[4];
+    u8 apu[APU_SNAPSHOT_BYTES];
 } MachineState;
 
 static void state_save(MachineState* s) {
@@ -2888,6 +2974,7 @@ static void state_save(MachineState* s) {
     s->last_poll_cycle = last_poll_cycle;
     s->frame_count = frame_count;
     memcpy(s->timers, timers, sizeof(timers));
+    apu_snapshot_save(s->apu);
 }
 
 static void state_load(const MachineState* s) {
@@ -2901,6 +2988,7 @@ static void state_load(const MachineState* s) {
     last_poll_cycle = s->last_poll_cycle;
     frame_count = s->frame_count;
     memcpy(timers, s->timers, sizeof(timers));
+    apu_snapshot_load(s->apu);
 }
 
 /* First differing byte in [a, a+n), skipping [skip_lo, skip_hi). -1 if none. */
