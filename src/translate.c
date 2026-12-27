@@ -4,26 +4,140 @@
 #include <string.h>
 #include <stdarg.h>
 
+/* ---- Lookup helpers ---- */
+
+/* Ascending comparator for qsort of u32 address arrays. */
+static int u32_asc(const void* a, const void* b) {
+    u32 x = *(const u32*)a, y = *(const u32*)b;
+    return (x > y) - (x < y);
+}
+
+/* Binary search a sorted u32 array; index or -1. analysis_run sorts
+ * blocks by start and functions by entry before translation, so the
+ * lookups below give the same answers as the linear scans they replace,
+ * in O(log n) instead of O(n). */
+static int u32_sorted_find(const u32* arr, int n, u32 key) {
+    int lo = 0, hi = n - 1;
+    while (lo <= hi) {
+        int mid = (lo + hi) / 2;
+        if (arr[mid] == key) return mid;
+        if (arr[mid] < key) lo = mid + 1;
+        else hi = mid - 1;
+    }
+    return -1;
+}
+
+/* The block whose start == addr, or NULL (blocks sorted by start).
+ * On duplicate starts (the same address analyzed in both modes) the
+ * first in array order wins - exactly what the linear scans this
+ * replaces returned, so walk back to the start of the equal group. */
+static const BasicBlock* block_find_by_start(const AnalysisCtx* an, u32 addr) {
+    int lo = 0, hi = an->num_blocks - 1, found = -1;
+    while (lo <= hi) {
+        int mid = (lo + hi) / 2;
+        u32 s = an->blocks[mid].start;
+        if (s == addr) { found = mid; break; }
+        if (s < addr) lo = mid + 1;
+        else hi = mid - 1;
+    }
+    if (found < 0) return NULL;
+    while (found > 0 && an->blocks[found - 1].start == addr) found--;
+    return &an->blocks[found];
+}
+
+/* Open-addressing set of u32 addresses. Stores key+1 so key 0 is
+ * representable; 0 = empty slot, so key 0xFFFFFFFF (which would wrap to
+ * 0) is kept in has_max instead. Membership only - callers keep their
+ * own arrays for emission order. */
+typedef struct {
+    u32* keys;
+    u32 mask;
+    int count;
+    bool has_max;
+} U32Set;
+
+static u32 u32set_slot(u32 key, u32 mask) {
+    u64 h = (u64)(key + 1) * 2654435761ull;
+    return (u32)(h >> 32) & mask;
+}
+
+static void u32set_init(U32Set* s, int cap_hint) {
+    u32 size = 16;
+    while (size < (u32)cap_hint * 2u + 2u) size *= 2;
+    s->keys = calloc(size, sizeof(u32));
+    s->mask = size - 1;
+    s->count = 0;
+    s->has_max = false;
+}
+
+static bool u32set_has(const U32Set* s, u32 key) {
+    if (key == 0xFFFFFFFFu) return s->has_max;
+    u32 k = key + 1;
+    u32 i = u32set_slot(key, s->mask);
+    while (s->keys[i]) {
+        if (s->keys[i] == k) return true;
+        i = (i + 1) & s->mask;
+    }
+    return false;
+}
+
+static void u32set_add(U32Set* s, u32 key) {
+    if (key == 0xFFFFFFFFu) { s->has_max = true; return; }
+    u32 k = key + 1;
+    u32 i = u32set_slot(key, s->mask);
+    while (s->keys[i]) {
+        if (s->keys[i] == k) return;
+        i = (i + 1) & s->mask;
+    }
+    s->keys[i] = k;
+    s->count++;
+    if ((u32)s->count * 2u >= s->mask + 1u) {
+        u32 old_size = s->mask + 1u, new_size = old_size * 2u;
+        u32* nk = calloc(new_size, sizeof(u32));
+        u32 nmask = new_size - 1u;
+        for (u32 j = 0; j < old_size; j++) {
+            if (s->keys[j]) {
+                u32 t = u32set_slot(s->keys[j] - 1, nmask);
+                while (nk[t]) t = (t + 1) & nmask;
+                nk[t] = s->keys[j];
+            }
+        }
+        free(s->keys);
+        s->keys = nk;
+        s->mask = nmask;
+    }
+}
+
+static void u32set_free(U32Set* s) { free(s->keys); }
+
 /* ---- Goto target validation ---- */
 
 /* Check if target address is a block owned by the current function */
 static bool is_local_label(TranslateCtx* ctx, u32 addr) {
-    for (int i = 0; i < ctx->num_local_blocks; i++) {
-        if (ctx->local_blocks[i] == addr) return true;
-    }
-    return false;
+    return u32_sorted_find(ctx->local_blocks, ctx->num_local_blocks, addr) >= 0;
 }
 
 /* Emit a goto or tail-call depending on whether the target is local */
 /* True if `addr` lies inside one of the blocks of the function being translated */
 static bool local_code_contains(TranslateCtx* ctx, u32 addr) {
-    for (int i = 0; i < ctx->num_local_blocks; i++) {
-        int lo = 0, hi = ctx->analysis->num_blocks - 1;
+    /* local_blocks is sorted, so only blocks starting at or below addr can
+     * contain it. Try those nearest first: the block holding addr is
+     * usually the last one starting <= addr. Blocks can overlap, and a
+     * start can have more than one block, so on a miss keep going down. */
+    int lo = 0, hi = ctx->num_local_blocks - 1, cand = -1;
+    while (lo <= hi) {
+        int mid = (lo + hi) / 2;
+        if (ctx->local_blocks[mid] <= addr) { cand = mid; lo = mid + 1; }
+        else hi = mid - 1;
+    }
+    for (int i = cand; i >= 0; i--) {
+        lo = 0;
+        hi = ctx->analysis->num_blocks - 1;
         while (lo <= hi) {   /* exact start lookup */
             int mid = (lo + hi) / 2;
             const BasicBlock* m = &ctx->analysis->blocks[mid];
             if (m->start == ctx->local_blocks[i]) {
-                if (addr >= m->start && addr < m->end) return true;
+                if (addr < m->end) return true;
                 break;
             }
             if (m->start < ctx->local_blocks[i]) lo = mid + 1; else hi = mid - 1;
@@ -1202,13 +1316,10 @@ void translate_emit_footer(TranslateCtx* ctx) {
 
 static bool function_is_huge(TranslateCtx* ctx, const Function* func) {
     u32 insns = 0;
-    for (int b = 0; b < func->num_blocks; b++)
-        for (int j = 0; j < ctx->analysis->num_blocks; j++)
-            if (ctx->analysis->blocks[j].start == func->block_addrs[b]) {
-                const BasicBlock* bb = &ctx->analysis->blocks[j];
-                insns += (bb->end - bb->start) / (bb->mode == CODE_ARM ? 4 : 2);
-                break;
-            }
+    for (int b = 0; b < func->num_blocks; b++) {
+        const BasicBlock* bb = block_find_by_start(ctx->analysis, func->block_addrs[b]);
+        if (bb) insns += (bb->end - bb->start) / (bb->mode == CODE_ARM ? 4 : 2);
+    }
     /* Many blocks alone can do it too: a 314-label LttP function (data
      * decoded as code, under the instruction limit) overflowed cl's own
      * stack at /O1 (exit 0xC00000FD) */
@@ -1229,15 +1340,7 @@ void translate_function(TranslateCtx* ctx, const Function* func) {
      * between blocks works correctly (BEQ skipping over code, etc). */
     u32* sorted_blocks = (u32*)malloc(func->num_blocks * sizeof(u32));
     memcpy(sorted_blocks, func->block_addrs, func->num_blocks * sizeof(u32));
-    for (int i = 0; i < func->num_blocks - 1; i++) {
-        for (int j = i + 1; j < func->num_blocks; j++) {
-            if (sorted_blocks[j] < sorted_blocks[i]) {
-                u32 tmp = sorted_blocks[i];
-                sorted_blocks[i] = sorted_blocks[j];
-                sorted_blocks[j] = tmp;
-            }
-        }
-    }
+    qsort(sorted_blocks, (size_t)func->num_blocks, sizeof(u32), u32_asc);
 
     /* Keep only addresses that are real blocks: Phase 7 copies successor
      * addresses as they are, including branch targets out of ROM when the
@@ -1264,18 +1367,16 @@ void translate_function(TranslateCtx* ctx, const Function* func) {
 
     /* A Thumb BL to setjmp: its continuation is where a longjmp resumes */
     ctx->setjmp_resume = 0;
-    for (int b = 0; b < nblocks && !ctx->setjmp_resume; b++)
-        for (int j = 0; j < ctx->analysis->num_blocks; j++) {
-            const BasicBlock* bb = &ctx->analysis->blocks[j];
-            if (bb->start != sorted_blocks[b]) continue;
-            for (u32 a = bb->start; bb->mode == CODE_THUMB && a + 2 < bb->end; a += 2) {
-                u16 hi = rom_read16(ctx->rom, a), lo = rom_read16(ctx->rom, a + 2);
-                if ((hi & 0xF800) != 0xF000 || (lo & 0xF800) != 0xF800) continue;
-                u32 t = a + 4 + (u32)((s32)((u32)hi << 21) >> 9) + ((lo & 0x7FFu) << 1);
-                if (is_setjmp(ctx, t)) { ctx->setjmp_resume = (a + 4) | 1; break; }
-            }
-            break;
+    for (int b = 0; b < nblocks && !ctx->setjmp_resume; b++) {
+        const BasicBlock* bb = block_find_by_start(ctx->analysis, sorted_blocks[b]);
+        if (!bb) continue;
+        for (u32 a = bb->start; bb->mode == CODE_THUMB && a + 2 < bb->end; a += 2) {
+            u16 hi = rom_read16(ctx->rom, a), lo = rom_read16(ctx->rom, a + 2);
+            if ((hi & 0xF800) != 0xF000 || (lo & 0xF800) != 0xF800) continue;
+            u32 t = a + 4 + (u32)((s32)((u32)hi << 21) >> 9) + ((lo & 0x7FFu) << 1);
+            if (is_setjmp(ctx, t)) { ctx->setjmp_resume = (a + 4) | 1; break; }
         }
+    }
 
     /* Blocks are emitted in address order, so a function that also owns code
      * below its entry (merged predecessors, Phase 7 copies) must jump to the
@@ -1288,13 +1389,7 @@ void translate_function(TranslateCtx* ctx, const Function* func) {
         u32 block_addr = sorted_blocks[b];
 
         /* Find the block */
-        BasicBlock* block = NULL;
-        for (int j = 0; j < ctx->analysis->num_blocks; j++) {
-            if (ctx->analysis->blocks[j].start == block_addr) {
-                block = &ctx->analysis->blocks[j];
-                break;
-            }
-        }
+        const BasicBlock* block = block_find_by_start(ctx->analysis, block_addr);
         if (!block) continue;
 
         /* Emit label for this block */
@@ -1411,18 +1506,32 @@ static void collect_missing_targets(const AnalysisCtx* analysis,
     u32* targets = malloc(sizeof(u32) * cap);
     int count = 0;
 
+    /* Function entries for the is-a-function check. analysis_run already
+     * sorts functions by entry; copy and sort again so the binary search
+     * below has a contiguous array to work with. */
+    u32* entries = malloc((size_t)analysis->num_functions * sizeof(u32));
+    for (int i = 0; i < analysis->num_functions; i++)
+        entries[i] = analysis->functions[i].entry;
+    qsort(entries, (size_t)analysis->num_functions, sizeof(u32), u32_asc);
+
+    /* Duplicate check for collected targets (first occurrence wins, as
+     * before; targets[] keeps the discovery order for emission) */
+    U32Set seen;
+    u32set_init(&seen, 8192);
+
     for (int fi = 0; fi < analysis->num_functions; fi++) {
         const Function* func = &analysis->functions[fi];
 
+        /* Sorted copy of this function's block addresses: the is-local
+         * check becomes O(log B) instead of a scan of the whole list. */
+        u32* sorted = malloc((size_t)func->num_blocks * sizeof(u32) + 1);
+        if (func->num_blocks > 0)
+            memcpy(sorted, func->block_addrs, (size_t)func->num_blocks * sizeof(u32));
+        qsort(sorted, (size_t)func->num_blocks, sizeof(u32), u32_asc);
+
         for (int bi = 0; bi < func->num_blocks; bi++) {
             /* Find this block */
-            const BasicBlock* block = NULL;
-            for (int j = 0; j < analysis->num_blocks; j++) {
-                if (analysis->blocks[j].start == func->block_addrs[bi]) {
-                    block = &analysis->blocks[j];
-                    break;
-                }
-            }
+            const BasicBlock* block = block_find_by_start(analysis, func->block_addrs[bi]);
             if (!block) continue;
 
             for (int s = 0; s < block->num_successors; s++) {
@@ -1430,31 +1539,14 @@ static void collect_missing_targets(const AnalysisCtx* analysis,
                 if (target == 0) continue;
 
                 /* Is it in this function's blocks? (would be a goto, not a call) */
-                bool is_local = false;
-                for (int k = 0; k < func->num_blocks; k++) {
-                    if (func->block_addrs[k] == target) {
-                        is_local = true;
-                        break;
-                    }
-                }
-                if (is_local) continue;
+                if (u32_sorted_find(sorted, func->num_blocks, target) >= 0) continue;
 
                 /* Is it a known function entry? (already has implementation) */
-                bool is_function = false;
-                for (int j = 0; j < analysis->num_functions; j++) {
-                    if (analysis->functions[j].entry == target) {
-                        is_function = true;
-                        break;
-                    }
-                }
-                if (is_function) continue;
+                if (u32_sorted_find(entries, analysis->num_functions, target) >= 0) continue;
 
                 /* Check for duplicates */
-                bool dup = false;
-                for (int j = 0; j < count; j++) {
-                    if (targets[j] == target) { dup = true; break; }
-                }
-                if (dup) continue;
+                if (u32set_has(&seen, target)) continue;
+                u32set_add(&seen, target);
 
                 if (count >= cap) {
                     cap *= 2;
@@ -1463,7 +1555,10 @@ static void collect_missing_targets(const AnalysisCtx* analysis,
                 targets[count++] = target;
             }
         }
+        free(sorted);
     }
+    u32set_free(&seen);
+    free(entries);
 
     *out_stubs = targets;
     *out_count = count;
@@ -1483,7 +1578,15 @@ int translate_multi(const GbaRom* rom, const AnalysisCtx* analysis, const char* 
     cap = num_stubs > cap ? num_stubs * 2 : cap;
     stubs = realloc(stubs, sizeof(u32) * cap);
 
-    /* Also collect BL targets not in function list */
+    /* Function entries (sorted) and a set mirroring stubs[] for the
+     * "known target" checks below */
+    u32* entries = malloc((size_t)analysis->num_functions * sizeof(u32));
+    for (int i = 0; i < analysis->num_functions; i++)
+        entries[i] = analysis->functions[i].entry;
+    qsort(entries, (size_t)analysis->num_functions, sizeof(u32), u32_asc);
+    U32Set stub_set;
+    u32set_init(&stub_set, num_stubs + 4096);
+    for (int i = 0; i < num_stubs; i++) u32set_add(&stub_set, stubs[i]);
     for (int i = 0; i < analysis->num_blocks; i++) {
         const BasicBlock* block = &analysis->blocks[i];
         if (block->mode == CODE_THUMB) {
@@ -1496,15 +1599,12 @@ int translate_multi(const GbaRom* rom, const AnalysisCtx* analysis, const char* 
                         ThumbInsn suffix = thumb_decode(next);
                         u32 bl_target = (addr + 4) + (u32)prefix.offset + suffix.imm;
 
-                        bool known = false;
-                        for (int j = 0; j < analysis->num_functions && !known; j++)
-                            if (analysis->functions[j].entry == bl_target) known = true;
-                        for (int j = 0; j < num_stubs && !known; j++)
-                            if (stubs[j] == bl_target) known = true;
-
+                        bool known = u32_sorted_find(entries, analysis->num_functions, bl_target) >= 0
+                                     || u32set_has(&stub_set, bl_target);
                         if (!known) {
                             if (num_stubs >= cap) { cap *= 2; stubs = realloc(stubs, sizeof(u32) * cap); }
                             stubs[num_stubs++] = bl_target;
+                            u32set_add(&stub_set, bl_target);
                         }
                         addr += 2;
                     }
@@ -1517,19 +1617,19 @@ int translate_multi(const GbaRom* rom, const AnalysisCtx* analysis, const char* 
                 ArmInsn insn = arm_decode(raw32);
                 if (insn.type == ARM_BL) {
                     u32 bl_target = addr + 8 + (u32)insn.branch_offset;
-                    bool known = false;
-                    for (int j = 0; j < analysis->num_functions && !known; j++)
-                        if (analysis->functions[j].entry == bl_target) known = true;
-                    for (int j = 0; j < num_stubs && !known; j++)
-                        if (stubs[j] == bl_target) known = true;
+                    bool known = u32_sorted_find(entries, analysis->num_functions, bl_target) >= 0
+                                 || u32set_has(&stub_set, bl_target);
                     if (!known) {
                         if (num_stubs >= cap) { cap *= 2; stubs = realloc(stubs, sizeof(u32) * cap); }
                         stubs[num_stubs++] = bl_target;
+                        u32set_add(&stub_set, bl_target);
                     }
                 }
             }
         }
     }
+    free(entries);
+    u32set_free(&stub_set);
     printf("[translate] %d stub functions needed\n", num_stubs);
 
     /* 1. Write game.h - forward declarations (including stubs) */
@@ -1594,6 +1694,12 @@ int translate_multi(const GbaRom* rom, const AnalysisCtx* analysis, const char* 
 
             TranslateCtx* stub_ctx = translate_create(rom, analysis, f);
 
+            /* Function entries for the stub BFS's is-a-function check */
+            u32* entries = malloc((size_t)analysis->num_functions * sizeof(u32));
+            for (int i = 0; i < analysis->num_functions; i++)
+                entries[i] = analysis->functions[i].entry;
+            qsort(entries, (size_t)analysis->num_functions, sizeof(u32), u32_asc);
+
             int start_idx = sf * stubs_per_file;
             int end_idx = start_idx + stubs_per_file;
             if (end_idx > num_stubs) end_idx = num_stubs;
@@ -1603,84 +1709,69 @@ int translate_multi(const GbaRom* rom, const AnalysisCtx* analysis, const char* 
 
                 /* Try to find the block at this address and translate it */
                 bool found = false;
-                for (int j = 0; j < analysis->num_blocks; j++) {
-                    if (analysis->blocks[j].start == addr) {
-                        /* Build a mini-function with this block and reachable successors */
-                        Function temp_func;
-                        memset(&temp_func, 0, sizeof(temp_func));
-                        temp_func.entry = addr;
-                        temp_func.mode = analysis->blocks[j].mode;
+                const BasicBlock* blk0 = block_find_by_start(analysis, addr);
+                if (blk0) {
+                    /* Build a mini-function with this block and reachable successors */
+                    Function temp_func;
+                    memset(&temp_func, 0, sizeof(temp_func));
+                    temp_func.entry = addr;
+                    temp_func.mode = blk0->mode;
 
-                        /* Bounded only as a runaway guard: a stub is a whole
-                         * function body (a fixed 32 truncated big ones, and
-                         * their missing blocks fell back to the interpreter). */
-                        int temp_cap = 4096;
-                        temp_func.block_addrs = malloc(sizeof(u32) * temp_cap);
-                        temp_func.num_blocks = 0;
+                    /* Bounded only as a runaway guard: a stub is a whole
+                     * function body (a fixed 32 truncated big ones, and
+                     * their missing blocks fell back to the interpreter). */
+                    int temp_cap = 4096;
+                    temp_func.block_addrs = malloc(sizeof(u32) * temp_cap);
+                    temp_func.num_blocks = 0;
 
-                        /* BFS: collect this block and reachable non-function blocks,
-                         * including jump-table cases */
-                        u32* queue = malloc(sizeof(u32) * temp_cap);
-                        int qh = 0, qt = 0;
-                        queue[qt++] = addr;
+                    /* BFS: collect this block and reachable non-function blocks,
+                     * including jump-table cases */
+                    u32* queue = malloc(sizeof(u32) * temp_cap);
+                    int qh = 0, qt = 0;
+                    queue[qt++] = addr;
 
-                        while (qh < qt && temp_func.num_blocks < temp_cap) {
-                            u32 cur = queue[qh++];
+                    while (qh < qt && temp_func.num_blocks < temp_cap) {
+                        u32 cur = queue[qh++];
 
-                            /* Skip if already added */
-                            bool dup = false;
-                            for (int k = 0; k < temp_func.num_blocks; k++) {
-                                if (temp_func.block_addrs[k] == cur) { dup = true; break; }
-                            }
-                            if (dup) continue;
+                        /* Skip if already added */
+                        bool dup = false;
+                        for (int k = 0; k < temp_func.num_blocks; k++) {
+                            if (temp_func.block_addrs[k] == cur) { dup = true; break; }
+                        }
+                        if (dup) continue;
 
-                            /* Find this block in analysis */
-                            const BasicBlock* blk = NULL;
-                            for (int k = 0; k < analysis->num_blocks; k++) {
-                                if (analysis->blocks[k].start == cur) {
-                                    blk = &analysis->blocks[k];
-                                    break;
-                                }
-                            }
-                            if (!blk) continue;
+                        /* Find this block in analysis */
+                        const BasicBlock* blk = block_find_by_start(analysis, cur);
+                        if (!blk) continue;
 
-                            temp_func.block_addrs[temp_func.num_blocks++] = cur;
+                        temp_func.block_addrs[temp_func.num_blocks++] = cur;
 
-                            /* Successors that aren't function entries, plus the
-                             * cases of a jump table ending this block */
-                            u32 succs[2 + 256];
-                            int nsucc = 0;
-                            for (int s = 0; s < blk->num_successors; s++)
-                                if (blk->successors[s]) succs[nsucc++] = blk->successors[s];
-                            for (int t = 0; t < analysis->num_jump_tables; t++) {
-                                const JumpTable* jt = &analysis->jump_tables[t];
-                                if (jt->branch_addr < blk->start || jt->branch_addr >= blk->end) continue;
-                                for (int e = 0; e < jt->num_entries && nsucc < 2 + 256; e++)
-                                    succs[nsucc++] = jt->targets[e];
-                            }
-                            for (int s = 0; s < nsucc && qt < temp_cap; s++) {
-                                u32 succ = succs[s];
-                                bool is_func = false;
-                                for (int k = 0; k < analysis->num_functions; k++) {
-                                    if (analysis->functions[k].entry == succ) {
-                                        is_func = true;
-                                        break;
-                                    }
-                                }
-                                if (!is_func) {
-                                    queue[qt++] = succ;
-                                }
+                        /* Successors that aren't function entries, plus the
+                         * cases of a jump table ending this block */
+                        u32 succs[2 + 256];
+                        int nsucc = 0;
+                        for (int s = 0; s < blk->num_successors; s++)
+                            if (blk->successors[s]) succs[nsucc++] = blk->successors[s];
+                        for (int t = 0; t < analysis->num_jump_tables; t++) {
+                            const JumpTable* jt = &analysis->jump_tables[t];
+                            if (jt->branch_addr < blk->start || jt->branch_addr >= blk->end) continue;
+                            for (int e = 0; e < jt->num_entries && nsucc < 2 + 256; e++)
+                                succs[nsucc++] = jt->targets[e];
+                        }
+                        for (int s = 0; s < nsucc && qt < temp_cap; s++) {
+                            u32 succ = succs[s];
+                            if (u32_sorted_find(entries, analysis->num_functions, succ) < 0) {
+                                queue[qt++] = succ;
                             }
                         }
-                        free(queue);
-
-                        if (temp_func.num_blocks > 0) {
-                            translate_function(stub_ctx, &temp_func);
-                            found = true;
-                        }
-                        free(temp_func.block_addrs);
-                        break;
                     }
+                    free(queue);
+
+                    if (temp_func.num_blocks > 0) {
+                        translate_function(stub_ctx, &temp_func);
+                        found = true;
+                    }
+                    free(temp_func.block_addrs);
                 }
 
                 if (!found) {
@@ -1688,6 +1779,7 @@ int translate_multi(const GbaRom* rom, const AnalysisCtx* analysis, const char* 
                 }
             }
 
+            free(entries);
             translate_free(stub_ctx);
             fclose(f);
         }
@@ -1725,7 +1817,11 @@ int translate_multi(const GbaRom* rom, const AnalysisCtx* analysis, const char* 
             int unresolved_cap = 2048;
             u32* unresolved = malloc(sizeof(u32) * unresolved_cap);
             int num_unresolved = 0;
-
+            U32Set unresolved_set;
+            u32set_init(&unresolved_set, 4096);
+            u32* defined_sorted = malloc((size_t)ndef * sizeof(u32));
+            memcpy(defined_sorted, defined, (size_t)ndef * sizeof(u32));
+            qsort(defined_sorted, (size_t)ndef, sizeof(u32), u32_asc);
             /* Scan funcs_*.c and stubs_*.c files */
             const char* scan_prefixes[] = { "funcs_", "stubs_", NULL };
             for (int pi = 0; scan_prefixes[pi]; pi++) {
@@ -1770,16 +1866,11 @@ int translate_multi(const GbaRom* rom, const AnalysisCtx* analysis, const char* 
                          * at runtime if ever reached. */
 
                         /* Check if defined */
-                        bool is_def = false;
-                        for (int j = 0; j < ndef && !is_def; j++)
-                            if (defined[j] == addr) is_def = true;
-                        if (is_def) continue;
+                        if (u32_sorted_find(defined_sorted, ndef, addr) >= 0) continue;
 
                         /* Check not already unresolved */
-                        bool dup = false;
-                        for (int j = 0; j < num_unresolved && !dup; j++)
-                            if (unresolved[j] == addr) dup = true;
-                        if (dup) continue;
+                        if (u32set_has(&unresolved_set, addr)) continue;
+                        u32set_add(&unresolved_set, addr);
 
                         if (num_unresolved >= unresolved_cap) {
                             unresolved_cap *= 2;
@@ -1835,6 +1926,8 @@ int translate_multi(const GbaRom* rom, const AnalysisCtx* analysis, const char* 
                 }
             }
 
+            u32set_free(&unresolved_set);
+            free(defined_sorted);
             free(unresolved);
             free(defined);
         }
