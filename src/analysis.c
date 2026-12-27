@@ -228,6 +228,17 @@ static bool arm_is_block_end(const ArmInsn* insn) {
     return false;
 }
 
+/* The function a branch target is attributed to when it is analyzed. A
+ * target queued without one goes to the most recently created function
+ * whose entry is at or below it (process_work_item), which is often an
+ * unrelated function analyzed later, and Phase 6 then pulls everything
+ * reachable from the misplaced block into that function as well. With a
+ * code-range map, B and Bcond targets and fall-throughs go to the function
+ * whose block branches. Without a map they keep the old attribution. */
+static u32 branch_parent(const AnalysisCtx* ctx, const Function* func) {
+    return (ctx->num_code_ranges > 0 && func) ? func->entry : 0;
+}
+
 static void analyze_arm_block(AnalysisCtx* ctx, u32 start, Function* func) {
     BasicBlock* block = add_block(ctx);
     block->start = start;
@@ -267,14 +278,17 @@ static void analyze_arm_block(AnalysisCtx* ctx, u32 start, Function* func) {
                     /* Unconditional branch */
                     block->successors[0] = target;
                     block->num_successors = 1;
-                    queue_push(ctx, target, CODE_ARM, addr, false);
+                    queue_push_ex(ctx, target, CODE_ARM, addr, false,
+                                 branch_parent(ctx, func));
                 } else {
                     /* Conditional branch: fallthrough + target */
                     block->successors[0] = addr + 4; /* fallthrough */
                     block->successors[1] = target;
                     block->num_successors = 2;
-                    queue_push(ctx, addr + 4, CODE_ARM, addr, false);
-                    queue_push(ctx, target, CODE_ARM, addr, false);
+                    queue_push_ex(ctx, addr + 4, CODE_ARM, addr, false,
+                                 branch_parent(ctx, func));
+                    queue_push_ex(ctx, target, CODE_ARM, addr, false,
+                                 branch_parent(ctx, func));
                 }
             } else if (insn.type == ARM_BL) {
                 u32 target = addr + 8 + (u32)insn.branch_offset;
@@ -329,7 +343,8 @@ static void analyze_arm_block(AnalysisCtx* ctx, u32 start, Function* func) {
                                     queue_push(ctx, target,
                                               target_thumb ? CODE_THUMB : CODE_ARM,
                                               addr, true);
-                                    queue_push(ctx, addr + 4, CODE_ARM, addr, false);
+                                    queue_push_ex(ctx, addr + 4, CODE_ARM, addr, false,
+                                                 branch_parent(ctx, func));
                                 } else {
                                     /* Tail branch */
                                     block->successors[0] = target;
@@ -608,14 +623,17 @@ static void analyze_thumb_block(AnalysisCtx* ctx, u32 start, Function* func) {
                 u32 target = addr + 4 + (u32)insn.offset;
                 block->successors[0] = target;
                 block->num_successors = 1;
-                queue_push(ctx, target, CODE_THUMB, addr, false);
+                queue_push_ex(ctx, target, CODE_THUMB, addr, false,
+                             branch_parent(ctx, func));
             } else if (insn.type == THUMB_COND_BRANCH) {
                 u32 target = addr + 4 + (u32)insn.offset;
                 block->successors[0] = addr + 2;
                 block->successors[1] = target;
                 block->num_successors = 2;
-                queue_push(ctx, addr + 2, CODE_THUMB, addr, false);
-                queue_push(ctx, target, CODE_THUMB, addr, false);
+                queue_push_ex(ctx, addr + 2, CODE_THUMB, addr, false,
+                             branch_parent(ctx, func));
+                queue_push_ex(ctx, target, CODE_THUMB, addr, false,
+                             branch_parent(ctx, func));
             } else if (insn.type == THUMB_BX) {
                 if (insn.rs == REG_LR) {
                     block->is_return = true;
