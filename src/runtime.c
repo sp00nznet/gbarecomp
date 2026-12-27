@@ -2703,37 +2703,41 @@ static void sram_load(void) {
     }
 }
 
-/* ---- Embedding API: SRAM/flash accessors ----
+/* ---- Embedding API: save accessors ----
  *
- * The save buffer is the cart's save: the `backup_size` bytes at offset 0
- * (e.g. 0x10000 for a 64 KiB flash part, never the 128 KiB allocation), the
- * same bytes sram_save/sram_load write and read. A host that owns
- * persistence moves them as bytes in both directions, and the snapshot below
- * carries them too: the validator's MachineState omits this buffer, and the
- * save is guest state (different save bytes, different machine). */
+ * The cart's save as the .sav/.eep files hold it: the EEPROM's storage
+ * when an EEPROM was detected (what eeprom_save writes), otherwise the
+ * first `backup_size` bytes of the SRAM/Flash buffer (what sram_save
+ * writes). The snapshot below carries the same bytes, since MachineState
+ * does not. */
 
-u32 gba_backup_size(void) { return backup_size; }
+static u8* save_store(u32* len) {
+    if (eeprom.present) { *len = (u32)sizeof(eeprom.storage); return eeprom.storage; }
+    *len = backup_size;
+    return sram;
+}
+
+u32 gba_backup_size(void) { u32 n; save_store(&n); return n; }
 
 u32 gba_sram_copy_out(u8* dst, u32 cap) {
-    if (!sram || !dst || cap < backup_size) return 0;
-    memcpy(dst, sram, backup_size);
-    return backup_size;
+    u32 n; u8* s = save_store(&n);
+    if (!s || !dst || cap < n) return 0;
+    memcpy(dst, s, n);
+    return n;
 }
 
 u32 gba_sram_copy_in(const u8* src, u32 len) {
-    if (!sram || !src || len != backup_size) return 0;
-    memcpy(sram, src, backup_size);
-    return backup_size;
+    u32 n; u8* s = save_store(&n);
+    if (!s || !src || len != n) return 0;
+    memcpy(s, src, n);
+    return n;
 }
 
 /* ---- Init/Shutdown ---- */
 
-/* Core init, shared by both entry points below. `rom`/`len` are copied into
- * the runtime's own buffer (the bus reads rom_data in place, and
- * gba_shutdown frees it). `save_base` non-NULL enables the runtime's
- * file-based persistence (the sram/eeprom paths derive from it); NULL
- * disables file saves entirely and leaves persistence to the host (the SRAM
- * accessors above). */
+/* Shared by gba_init and gba_init_bytes. The ROM image is copied into
+ * rom_data. The .sav/.eep paths are derived from `save_base`; with NULL
+ * there are none, and sram_save/eeprom_save do nothing. */
 static void gba_init_core(const u8* rom, u32 len, const char* save_base) {
     if (getenv("GBA_VALIDATE")) g_validate = atoi(getenv("GBA_VALIDATE"));
     if (getenv("GBA_TRACE_UNWIND")) g_unwind_trace = atoi(getenv("GBA_TRACE_UNWIND"));
@@ -2747,17 +2751,15 @@ static void gba_init_core(const u8* rom, u32 len, const char* save_base) {
     oam     = calloc(1, 0x400);
     sram    = calloc(1, 0x20000);
 
-    /* ROM image: the runtime's own copy of what the caller passed */
     rom_size = len;
-    rom_data = malloc(rom_size);
+    rom_data = malloc(rom_size ? rom_size : 1);
     if (!rom_data) {
         fprintf(stderr, "[runtime] Out of memory for ROM\n");
         exit(1);
     }
     memcpy(rom_data, rom, rom_size);
 
-    /* Set up SRAM save path (only when the host delegates persistence to
-     * the runtime; gba_init_bytes passes no base, so no path is derived) */
+    /* Set up SRAM save path */
     if (save_base) {
         strncpy(sram_path, save_base, sizeof(sram_path) - 5);
         sram_path[sizeof(sram_path) - 5] = '\0';
@@ -2815,7 +2817,7 @@ static void gba_init_core(const u8* rom, u32 len, const char* save_base) {
 
     fprintf(stderr, "[runtime] GBA static recomp runtime initialized\n");
     fprintf(stderr, "[runtime] ROM: %u bytes (%s)\n", rom_size,
-            save_base ? save_base : "bytes");
+            save_base ? save_base : "from memory");
     fflush(stderr);
 
     /* Initialize display */
@@ -2842,13 +2844,9 @@ void gba_init(const char* rom_path) {
     }
     fclose(f);
     gba_init_core(buf, (u32)sz, rom_path);
-    free(buf); /* gba_init_core copied the image into rom_data */
+    free(buf);
 }
 
-/* Embedding API: init from memory, not a path. The same machine gba_init
- * builds, from an image the host already holds; no save path is derived, so
- * the runtime never touches the filesystem for saves and the host owns
- * persistence (through the SRAM accessors above). */
 void gba_init_bytes(const u8* rom, u32 len) {
     gba_init_core(rom, len, NULL);
 }
@@ -2957,40 +2955,39 @@ static void state_load(const MachineState* s) {
     memcpy(timers, s->timers, sizeof(timers));
 }
 
-/* ---- Embedding API: snapshot serialization (save states) ----
+/* ---- Embedding API: snapshots ----
  *
- * The validator's MachineState covers the machine but omits the SRAM/flash
- * buffer, and the save is guest state: different save bytes, different
- * machine. So the snapshot is this state PLUS the SRAM bytes, in a fixed
- * format: [MachineState raw][backup_size SRAM bytes][u32 format, LE].
+ * [MachineState bytes][save bytes (gba_sram_copy_out's)][u32 format, LE].
+ * MachineState is what the validator saves and restores: memory, I/O
+ * registers, CPU registers and flags, the scheduler counters and timers.
+ * It is copied as laid out in memory, so a snapshot loads only into a
+ * build with the same layout; bump GBA_SNAPSHOT_FORMAT when it changes.
  *
- * Every field is an integer or a byte array (no doubles, no pointers) and
- * the struct's padding is zero on every target (static zero-init, never
- * written), so the serialization is byte-identical across build targets of
- * the same endianness and a host can hash it as the machine's full state
- * (rollback, netplay, desync checks). The format word makes an older
- * snapshot refuse to load by construction; bump GBA_SNAPSHOT_FORMAT whenever
- * the layout moves.
- *
- * The buffer is static, not stack: the struct is ~400 KB, and the validator's
- * own snapshot buffers are static for the same two reasons. */
+ * Not included: the host call stack of the recompiled code (where the
+ * game is running), DMA address latches, Flash/EEPROM command state, the
+ * display's key and frame state, and other runtime statics such as in_irq
+ * and cycle_credit. A load reproduces the saved machine
+ * only when the game is at the same point in its code as when it was
+ * saved, for example both at the frame boundary of the same wait loop. */
 
 #define GBA_SNAPSHOT_FORMAT 1u
 
 u32 gba_snapshot_size(void) {
-    return (u32)sizeof(MachineState) + backup_size + 4u;
+    u32 n; save_store(&n);
+    return (u32)sizeof(MachineState) + n + 4u;
 }
 
 u32 gba_snapshot_save(u8* out, u32 cap) {
-    const u32 need = (u32)sizeof(MachineState) + backup_size + 4u;
-    if (!sram || !out || cap < need) return 0;
+    u32 n; const u8* save = save_store(&n);
+    const u32 need = (u32)sizeof(MachineState) + n + 4u;
+    if (!save || !out || cap < need) return 0;
     static MachineState s;
     state_save(&s);
     u8* p = out;
     memcpy(p, &s, sizeof(MachineState));
     p += sizeof(MachineState);
-    memcpy(p, sram, backup_size);
-    p += backup_size;
+    memcpy(p, save, n);
+    p += n;
     p[0] = (u8)(GBA_SNAPSHOT_FORMAT);
     p[1] = (u8)(GBA_SNAPSHOT_FORMAT >> 8);
     p[2] = (u8)(GBA_SNAPSHOT_FORMAT >> 16);
@@ -2999,8 +2996,9 @@ u32 gba_snapshot_save(u8* out, u32 cap) {
 }
 
 u32 gba_snapshot_load(const u8* in, u32 len) {
-    const u32 need = (u32)sizeof(MachineState) + backup_size + 4u;
-    if (!sram || !in || len != need) return 0;
+    u32 n; u8* save = save_store(&n);
+    const u32 need = (u32)sizeof(MachineState) + n + 4u;
+    if (!save || !in || len != need) return 0;
     if ((u8)in[need - 4] != (u8)(GBA_SNAPSHOT_FORMAT) ||
         (u8)in[need - 3] != (u8)(GBA_SNAPSHOT_FORMAT >> 8) ||
         (u8)in[need - 2] != (u8)(GBA_SNAPSHOT_FORMAT >> 16) ||
@@ -3009,7 +3007,7 @@ u32 gba_snapshot_load(const u8* in, u32 len) {
     static MachineState s;
     memcpy(&s, in, sizeof(MachineState));
     state_load(&s);
-    memcpy(sram, in + sizeof(MachineState), backup_size);
+    memcpy(save, in + sizeof(MachineState), n);
     return 1;
 }
 

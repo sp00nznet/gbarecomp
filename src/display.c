@@ -95,18 +95,8 @@ static FILE* s_input = NULL;     /* --input script: "<frame> <keymask hex>" line
 static long  s_next_input_frame = -1;
 static u16   s_next_input_keys = 0;
 
-/* Embedding API state: inert unless the setters below are called, so every
- * existing consumer is unchanged. */
-
-/* Headless runs compose only the frames they keep (record/screenshot):
- * "drawing is half a headless run". A host that presents every frame forces
- * composition on; the flag lifts the skip, the drawing path is unchanged. */
-static int s_force_render = 0;
-
-/* Frame-boundary hook: display_pace() is called once per VBlank, after the
- * frame is composed: the one point per frame where a host can take the frame
- * and hand back input (the host then owns the clock). */
-static void (*s_pace_hook)(void) = NULL;
+static int s_force_render = 0;               /* display_force_render */
+static void (*s_pace_hook)(void) = NULL;     /* display_set_pace_hook */
 
 #ifdef _WIN32
 #define popen _popen
@@ -656,28 +646,14 @@ u16 display_get_keys(void) {
     return (u16)(~s_keys_pressed) & 0x03FF;
 }
 
-/* ---- Embedding API ----
- * Each call is a door next to state that already exists; none changes what an
- * existing consumer (SDL window, --record, --input script, --frames) sees. */
+/* ---- Embedding API (display.h) ---- */
 
-/* Key injection: the host's pad word becomes the key source. `pressed` is in
- * the same bit order as the SDL path (bit set = pressed); display_get_keys
- * applies the active-low inversion at each VBlank refresh of KEYINPUT,
- * exactly as before. The SDL and script paths are the only other writers of
- * this state, and a headless host uses neither, so this setter is the key
- * source there. */
 void display_set_keys(u16 pressed) { s_keys_pressed = pressed; }
 
-/* Forced composition: compose every frame, not only the kept ones. */
 void display_force_render(void) { s_force_render = 1; }
 
-/* Pixel access: the composed 240x160 frame, ARGB8888 (memory bytes B,G,R,A,
- * alpha unused). The writer is the emulation thread; read it only at the
- * frame boundary (from the pace hook, or while that thread is parked). */
 const u32* display_framebuf(void) { return s_framebuf; }
 
-/* Frame-boundary hook: called once per VBlank from display_pace(), after the
- * frame is composed. Replaces the SDL_Delay pacing when set. */
 void display_set_pace_hook(void (*fn)(void)) { s_pace_hook = fn; }
 
 void display_shutdown(void) {

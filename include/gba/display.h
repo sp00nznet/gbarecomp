@@ -38,26 +38,24 @@ u16 display_get_keys(void);
 void display_shutdown(void);
 
 /* ---- Embedding API ----
- * For hosts that drive the runtime themselves (a libretro-style core, a
- * browser build, a test harness). Additive: every call is inert unless the
- * host uses it, so the SDL and --input-script behaviour above is unchanged. */
+ * For hosts that drive the runtime themselves. Nothing here changes
+ * behaviour unless the host calls it. */
 
-/* Key injection: set the key source directly (same bit order as the SDL
- * path: bit set = pressed; display_get_keys applies the active-low inversion
- * at each VBlank refresh of KEYINPUT, as always). */
+/* Set the pressed keys (bit set = pressed, KEYINPUT bit order). KEYINPUT
+ * takes them, inverted, at the next VBlank. SDL input and an --input
+ * script also write this state. */
 void display_set_keys(u16 pressed);
 
-/* Forced composition: compose every frame, not only the kept ones
- * (record/screenshot), for a host that presents every frame. */
+/* Headless: compose every frame, not only recorded/screenshot ones. */
 void display_force_render(void);
 
-/* Pixel access: the composed 240x160 frame (ARGB8888; memory bytes
- * B,G,R,A). Written by the emulation thread each frame; read between frames. */
+/* The composed 240x160 frame, ARGB8888 (alpha 0xFF), row-major. Lines are
+ * drawn as the machine runs (headless: only with display_force_render or
+ * on recorded/screenshot frames); read it from the pace hook. */
 const u32* display_framebuf(void);
 
-/* Frame-boundary hook: called once per VBlank from display_pace(), after the
- * frame is composed: the one point per frame where a host can take the frame
- * and hand back input. Replaces the SDL_Delay pacing when set. */
+/* Called from display_pace() once per VBlank, after the frame is complete,
+ * instead of the SDL_Delay pacing. */
 void display_set_pace_hook(void (*fn)(void));
 
 #endif
