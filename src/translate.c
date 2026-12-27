@@ -12,12 +12,10 @@ static int u32_asc(const void* a, const void* b) {
     return (x > y) - (x < y);
 }
 
-/* Binary search a sorted u32 array; index or -1. Blocks are sorted by
- * start and functions by entry (analysis_run sorts both before
- * translation, and both are unique), so the binary searches below give
- * the same answers as the linear address scans they replace - the scans
- * just do not finish at a large ROM's scale (Advance Wars 2: ~600k blocks, tens of millions
- * of function-block memberships). */
+/* Binary search a sorted u32 array; index or -1. analysis_run sorts
+ * blocks by start and functions by entry before translation, so the
+ * lookups below give the same answers as the linear scans they replace,
+ * in O(log n) instead of O(n). */
 static int u32_sorted_find(const u32* arr, int n, u32 key) {
     int lo = 0, hi = n - 1;
     while (lo <= hi) {
@@ -48,12 +46,14 @@ static const BasicBlock* block_find_by_start(const AnalysisCtx* an, u32 addr) {
 }
 
 /* Open-addressing set of u32 addresses. Stores key+1 so key 0 is
- * representable; 0 = empty slot. Membership only - callers keep their
+ * representable; 0 = empty slot, so key 0xFFFFFFFF (which would wrap to
+ * 0) is kept in has_max instead. Membership only - callers keep their
  * own arrays for emission order. */
 typedef struct {
     u32* keys;
     u32 mask;
     int count;
+    bool has_max;
 } U32Set;
 
 static u32 u32set_slot(u32 key, u32 mask) {
@@ -67,9 +67,11 @@ static void u32set_init(U32Set* s, int cap_hint) {
     s->keys = calloc(size, sizeof(u32));
     s->mask = size - 1;
     s->count = 0;
+    s->has_max = false;
 }
 
 static bool u32set_has(const U32Set* s, u32 key) {
+    if (key == 0xFFFFFFFFu) return s->has_max;
     u32 k = key + 1;
     u32 i = u32set_slot(key, s->mask);
     while (s->keys[i]) {
@@ -80,6 +82,7 @@ static bool u32set_has(const U32Set* s, u32 key) {
 }
 
 static void u32set_add(U32Set* s, u32 key) {
+    if (key == 0xFFFFFFFFu) { s->has_max = true; return; }
     u32 k = key + 1;
     u32 i = u32set_slot(key, s->mask);
     while (s->keys[i]) {
@@ -117,17 +120,30 @@ static bool is_local_label(TranslateCtx* ctx, u32 addr) {
 /* Emit a goto or tail-call depending on whether the target is local */
 /* True if `addr` lies inside one of the blocks of the function being translated */
 static bool local_code_contains(TranslateCtx* ctx, u32 addr) {
-    /* local_blocks is sorted and its blocks are disjoint, so the only
-     * candidate that can contain addr is the last one starting <= addr */
+    /* local_blocks is sorted, so only blocks starting at or below addr can
+     * contain it. Try those nearest first: the block holding addr is
+     * usually the last one starting <= addr. Blocks can overlap, and a
+     * start can have more than one block, so on a miss keep going down. */
     int lo = 0, hi = ctx->num_local_blocks - 1, cand = -1;
     while (lo <= hi) {
         int mid = (lo + hi) / 2;
         if (ctx->local_blocks[mid] <= addr) { cand = mid; lo = mid + 1; }
         else hi = mid - 1;
     }
-    if (cand < 0) return false;
-    const BasicBlock* m = block_find_by_start(ctx->analysis, ctx->local_blocks[cand]);
-    return m != NULL && addr < m->end;
+    for (int i = cand; i >= 0; i--) {
+        lo = 0;
+        hi = ctx->analysis->num_blocks - 1;
+        while (lo <= hi) {   /* exact start lookup */
+            int mid = (lo + hi) / 2;
+            const BasicBlock* m = &ctx->analysis->blocks[mid];
+            if (m->start == ctx->local_blocks[i]) {
+                if (addr < m->end) return true;
+                break;
+            }
+            if (m->start < ctx->local_blocks[i]) lo = mid + 1; else hi = mid - 1;
+        }
+    }
+    return false;
 }
 
 static void emit_goto_or_tailcall(TranslateCtx* ctx, u32 target) {
@@ -1507,8 +1523,7 @@ static void collect_missing_targets(const AnalysisCtx* analysis,
         const Function* func = &analysis->functions[fi];
 
         /* Sorted copy of this function's block addresses: the is-local
-         * check becomes O(log B) instead of a scan of the whole list
-         * (B reaches tens of thousands on the big merged functions). */
+         * check becomes O(log B) instead of a scan of the whole list. */
         u32* sorted = malloc((size_t)func->num_blocks * sizeof(u32) + 1);
         if (func->num_blocks > 0)
             memcpy(sorted, func->block_addrs, (size_t)func->num_blocks * sizeof(u32));

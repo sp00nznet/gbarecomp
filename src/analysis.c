@@ -983,9 +983,8 @@ static int block_map_lookup(const BlockIndexMap* map, u32 mask, u32 addr) {
 
 /* Open-addressing set of the block addresses of one function. Phase 6's
  * "is this block already in our function?" check and merge-append use it
- * instead of rescanning func->block_addrs: that scan is O(B) per edge and
- * B reaches tens of thousands on the big merged functions of a large ROM
- * (Advance Wars 2), which is what makes the pass hang. Same answers, O(1) average. */
+ * instead of rescanning func->block_addrs, which is O(B) per edge for a
+ * function of B blocks. Same answers, O(1) average. */
 typedef struct {
     u32* addrs;   /* keys, valid where values >= 0 */
     int* values;  /* >= 0 = occupied slot */
@@ -1336,13 +1335,11 @@ void analysis_run(AnalysisCtx* ctx) {
         /* Per-function membership hash sets are built inside the DFS below
          * ("is block X already in function F?" in O(1)); they replace the
          * old block_owner map plus the per-edge linear scans over
-         * func->block_addrs, which are O(B) per edge with B up to tens of
-         * thousands on a large ROM. */
+         * func->block_addrs. */
 
         /* Hash map: block start address -> block index (open addressing,
          * first index wins on a duplicate start - the same first-match rule
-         * the O(num_blocks) linear scans it replaces used). At ~600k blocks
-         * those scans do not finish; the map makes every lookup O(1). */
+         * the O(num_blocks) linear scans it replaces used). */
         u32 map_size = 64;
         while (map_size < (u32)ctx->num_blocks * 2u) map_size *= 2;
         u32 map_mask = map_size - 1;
