@@ -434,9 +434,14 @@ static bool thumb_is_block_end(const ThumbInsn* insn) {
  * the now-visited address, Phase 6 treats the fall-through as a tail call,
  * and the host's emitted code ends there. Rejected, the address becomes a
  * late entry if its host is analyzed, and Phase 7 gives it its own copy
- * without truncating the host. Without a map the halfwords in between are
- * unclassified, so the check is skipped (the previous behaviour). */
+ * without truncating the host. A map also rejects a target whose halfword
+ * is 0x0000 (`movs r0, r0`): toolchains put it between a function end and
+ * a word-aligned literal pool, and no function starts with it. Without a
+ * map the halfwords in between are unclassified, so neither check runs
+ * (the previous behaviour). */
 static bool thumb_follows_function_end(const AnalysisCtx* ctx, u32 addr) {
+    if (ctx->num_code_ranges > 0 && rom_read16(ctx->rom, addr) == 0x0000)
+        return false;
     for (u32 back = 2; back <= 12; back += 2) {
         u32 prev = addr - back;
         if (prev < GBA_ROM_START) return false;
