@@ -60,6 +60,12 @@ static bool queue_empty(const AnalysisCtx* ctx) {
  * empty stub. Registered after Phase 6, like Phase 4b's pointers, so Phase 7
  * splits the host block and gives it its own copy. Bit 0 = Thumb. */
 static void late_entry(AnalysisCtx* ctx, u32 addr, CodeType mode) {
+    /* With a code-range map, data stays data: a call or pointer into it
+     * would only give Phase 7 an entry with no code to copy */
+    if (ctx->num_code_ranges > 0) {
+        u32 idx = addr_to_idx(addr);
+        if (idx < ctx->codemap_size && ctx->codemap[idx] == CODE_DATA) return;
+    }
     GROW(ctx->late_entries, ctx->num_late_entries, ctx->cap_late_entries, u32);
     ctx->late_entries[ctx->num_late_entries++] = addr | (mode == CODE_THUMB ? 1u : 0u);
 }
@@ -106,6 +112,58 @@ static WorkItem queue_pop(AnalysisCtx* ctx) {
     WorkItem item = ctx->queue[ctx->queue_head];
     ctx->queue_head = (ctx->queue_head + 1) % ctx->queue_cap;
     return item;
+}
+
+/* ---- Phase 0: code-range constraint (--code-ranges) ---- */
+
+/* Most data decodes as some ARM or Thumb instruction, so a sweep that runs
+ * off the end of code into data keeps going and turns the data into blocks
+ * of a function. When the caller supplies a map of the ROM's code
+ * (--code-ranges: [start, end) pairs), every ROM halfword outside the listed
+ * ranges is marked CODE_DATA here, before any sweep or entry is queued:
+ * is_visited() is then true across the data, so queue_push_ex, the block
+ * loops, the Phase 4 prologue scan and the Phase 4b pointer scan all stop at
+ * the code edge. Halfwords inside a listed range are left unmarked. Without
+ * a range file nothing is marked and analysis is unchanged. */
+static void mark_code_ranges(AnalysisCtx* ctx) {
+    if (ctx->num_code_ranges == 0) return;
+    const u32 size = ctx->rom->size;
+    int ri = 0;
+    u64 hw_marked = 0;
+    for (u32 off = 0; off + 2 <= size; off += 2) {
+        u32 addr = GBA_ROM_START + off;
+        /* Ranges are sorted and non-overlapping (load-time checked), so a
+         * single forward pointer decides membership for each halfword. */
+        while (ri < ctx->num_code_ranges && ctx->code_range_end[ri] <= addr)
+            ri++;
+        bool in_code = ri < ctx->num_code_ranges &&
+                       ctx->code_range_start[ri] <= addr;
+        if (!in_code) {
+            mark_code(ctx, addr, CODE_DATA);
+            hw_marked++;
+        }
+    }
+    printf("[analysis] Phase 0: %d code range(s), %llu of %llu halfword(s) marked data\n",
+           ctx->num_code_ranges, (unsigned long long)hw_marked,
+           (unsigned long long)(size / 2));
+}
+
+/* With a code-range map, a word that decoded code loads PC-relative is a
+ * literal-pool word, and is marked CODE_DATA if no sweep has decoded it yet.
+ * A map can list pools as code (one derived from an earlier analysis holds
+ * every pool that analysis decoded as instructions). Then a sweep that runs
+ * on into the pool, or a Phase 4b pointer aimed at it, decodes the constant
+ * as instructions, and Phase 7 copies them into whatever function gets the
+ * address as a late entry. Bytes already decoded are left alone, so code
+ * analyzed earlier is never taken back. Without a map nothing is marked. */
+static void mark_literal_word(AnalysisCtx* ctx, u32 pool) {
+    if (ctx->num_code_ranges == 0 || (pool & 3) || !addr_in_rom(ctx, pool + 2)) return;
+    u32 idx = addr_to_idx(pool);
+    u8 lo = ctx->codemap[idx], hi = ctx->codemap[idx + 1];
+    if (lo == CODE_ARM || lo == CODE_THUMB || hi == CODE_ARM || hi == CODE_THUMB) return;
+    if (lo == CODE_DATA && hi == CODE_DATA) return;     /* outside the map */
+    ctx->codemap[idx] = ctx->codemap[idx + 1] = CODE_DATA;
+    ctx->literal_words++;
 }
 
 /* ---- Block management ---- */
@@ -170,6 +228,17 @@ static bool arm_is_block_end(const ArmInsn* insn) {
     return false;
 }
 
+/* The function a branch target is attributed to when it is analyzed. A
+ * target queued without one goes to the most recently created function
+ * whose entry is at or below it (process_work_item), which is often an
+ * unrelated function analyzed later, and Phase 6 then pulls everything
+ * reachable from the misplaced block into that function as well. With a
+ * code-range map, B and Bcond targets and fall-throughs go to the function
+ * whose block branches. Without a map they keep the old attribution. */
+static u32 branch_parent(const AnalysisCtx* ctx, const Function* func) {
+    return (ctx->num_code_ranges > 0 && func) ? func->entry : 0;
+}
+
 static void analyze_arm_block(AnalysisCtx* ctx, u32 start, Function* func) {
     BasicBlock* block = add_block(ctx);
     block->start = start;
@@ -193,6 +262,9 @@ static void analyze_arm_block(AnalysisCtx* ctx, u32 start, Function* func) {
         u32 raw = rom_read32(ctx->rom, addr);
         ArmInsn insn = arm_decode(raw);
         ctx->arm_insn_count++;
+        if (insn.type == ARM_LDR && insn.rn == REG_PC && !insn.i && insn.p &&
+            !insn.w && !insn.b)                 /* LDR rd, [pc, #imm] */
+            mark_literal_word(ctx, insn.u ? addr + 8 + insn.imm : addr + 8 - insn.imm);
 
         if (arm_is_block_end(&insn)) {
             block->end = addr + 4;
@@ -206,14 +278,17 @@ static void analyze_arm_block(AnalysisCtx* ctx, u32 start, Function* func) {
                     /* Unconditional branch */
                     block->successors[0] = target;
                     block->num_successors = 1;
-                    queue_push(ctx, target, CODE_ARM, addr, false);
+                    queue_push_ex(ctx, target, CODE_ARM, addr, false,
+                                 branch_parent(ctx, func));
                 } else {
                     /* Conditional branch: fallthrough + target */
                     block->successors[0] = addr + 4; /* fallthrough */
                     block->successors[1] = target;
                     block->num_successors = 2;
-                    queue_push(ctx, addr + 4, CODE_ARM, addr, false);
-                    queue_push(ctx, target, CODE_ARM, addr, false);
+                    queue_push_ex(ctx, addr + 4, CODE_ARM, addr, false,
+                                 branch_parent(ctx, func));
+                    queue_push_ex(ctx, target, CODE_ARM, addr, false,
+                                 branch_parent(ctx, func));
                 }
             } else if (insn.type == ARM_BL) {
                 u32 target = addr + 8 + (u32)insn.branch_offset;
@@ -268,7 +343,8 @@ static void analyze_arm_block(AnalysisCtx* ctx, u32 start, Function* func) {
                                     queue_push(ctx, target,
                                               target_thumb ? CODE_THUMB : CODE_ARM,
                                               addr, true);
-                                    queue_push(ctx, addr + 4, CODE_ARM, addr, false);
+                                    queue_push_ex(ctx, addr + 4, CODE_ARM, addr, false,
+                                                 branch_parent(ctx, func));
                                 } else {
                                     /* Tail branch */
                                     block->successors[0] = target;
@@ -363,15 +439,40 @@ static bool thumb_is_block_end(const ThumbInsn* insn) {
  * alignment padding and up to two literal-pool words. Used to vet code
  * pointers found in data before analyzing code nothing else reaches. The
  * pool words aren't checked (they're arbitrary data), so this is a heuristic;
- * an unanalyzed target that passes it is analyzed as a function entry. */
+ * an unanalyzed target that passes it is analyzed as a function entry.
+ *
+ * With a code-range map loaded (--code-ranges), the halfwords between the
+ * end instruction and `addr` must all be outside the map (CODE_DATA). If any
+ * is inside it, `addr` is taken to be inside a function rather than at the
+ * start of one. Accepting such an address queues it as a fresh entry in the
+ * same pass as its host; if it is analyzed first, the host's block stops at
+ * the now-visited address, Phase 6 treats the fall-through as a tail call,
+ * and the host's emitted code ends there. Rejected, the address becomes a
+ * late entry if its host is analyzed, and Phase 7 gives it its own copy
+ * without truncating the host. A map also rejects a target whose halfword
+ * is 0x0000 (`movs r0, r0`): toolchains put it between a function end and
+ * a word-aligned literal pool, and no function starts with it. Without a
+ * map the halfwords in between are unclassified, so neither check runs
+ * (the previous behaviour). */
 static bool thumb_follows_function_end(const AnalysisCtx* ctx, u32 addr) {
+    if (ctx->num_code_ranges > 0 && rom_read16(ctx->rom, addr) == 0x0000)
+        return false;
     for (u32 back = 2; back <= 12; back += 2) {
         u32 prev = addr - back;
         if (prev < GBA_ROM_START) return false;
         u16 hw = rom_read16(ctx->rom, prev);
-        if ((hw & 0xFF87) == 0x4700) return true;          /* BX Rs */
-        if ((hw & 0xFF00) == 0xBD00) return true;          /* POP {.., pc} */
-        if ((hw & 0xF800) == 0xE000) return true;          /* B label */
+        if ((hw & 0xFF87) == 0x4700 ||                     /* BX Rs */
+            (hw & 0xFF00) == 0xBD00 ||                     /* POP {.., pc} */
+            (hw & 0xF800) == 0xE000) {                     /* B label */
+            if (ctx->num_code_ranges > 0) {
+                for (u32 x = prev + 2; x < addr; x += 2) {
+                    u32 idx = addr_to_idx(x);
+                    if (idx >= ctx->codemap_size || ctx->codemap[idx] != CODE_DATA)
+                        return false;
+                }
+            }
+            return true;
+        }
     }
     return false;
 }
@@ -472,6 +573,8 @@ static void analyze_thumb_block(AnalysisCtx* ctx, u32 start, Function* func) {
         u16 raw = rom_read16(ctx->rom, addr);
         ThumbInsn insn = thumb_decode(raw);
         ctx->thumb_insn_count++;
+        if (insn.type == THUMB_PC_REL_LOAD)     /* LDR rd, [pc, #imm] */
+            mark_literal_word(ctx, ((addr + 4) & ~3u) + insn.imm);
 
         /* Handle BL prefix (first half) - not a block end, just save the offset */
         if (insn.type == THUMB_LONG_BRANCH && !insn.is_suffix) {
@@ -520,14 +623,17 @@ static void analyze_thumb_block(AnalysisCtx* ctx, u32 start, Function* func) {
                 u32 target = addr + 4 + (u32)insn.offset;
                 block->successors[0] = target;
                 block->num_successors = 1;
-                queue_push(ctx, target, CODE_THUMB, addr, false);
+                queue_push_ex(ctx, target, CODE_THUMB, addr, false,
+                             branch_parent(ctx, func));
             } else if (insn.type == THUMB_COND_BRANCH) {
                 u32 target = addr + 4 + (u32)insn.offset;
                 block->successors[0] = addr + 2;
                 block->successors[1] = target;
                 block->num_successors = 2;
-                queue_push(ctx, addr + 2, CODE_THUMB, addr, false);
-                queue_push(ctx, target, CODE_THUMB, addr, false);
+                queue_push_ex(ctx, addr + 2, CODE_THUMB, addr, false,
+                             branch_parent(ctx, func));
+                queue_push_ex(ctx, target, CODE_THUMB, addr, false,
+                             branch_parent(ctx, func));
             } else if (insn.type == THUMB_BX) {
                 if (insn.rs == REG_LR) {
                     block->is_return = true;
@@ -971,6 +1077,8 @@ void analysis_free(AnalysisCtx* ctx) {
     free(ctx->jump_tables);
     free(ctx->extra_entries);
     free(ctx->late_entries);
+    free(ctx->code_range_start);
+    free(ctx->code_range_end);
 
     free(ctx->queue);
     free(ctx);
@@ -997,7 +1105,78 @@ int analysis_load_entries(AnalysisCtx* ctx, const char* path) {
     return ctx->num_extra_entries;
 }
 
+typedef struct { u32 start, end; } CodeRangePair;
+
+static int code_range_cmp(const void* a, const void* b) {
+    const CodeRangePair* x = a;
+    const CodeRangePair* y = b;
+    if (x->start != y->start) return (x->start < y->start) ? -1 : 1;
+    if (x->end != y->end) return (x->end < y->end) ? -1 : 1;
+    return 0;
+}
+
+int analysis_load_code_ranges(AnalysisCtx* ctx, const char* path) {
+    FILE* f = fopen(path, "r");
+    if (!f) return -1;
+    CodeRangePair* pairs = NULL;
+    int n = 0, cap = 0;
+    char line[256];
+    int lineno = 0;
+    while (fgets(line, sizeof(line), f)) {
+        lineno++;
+        char* p = line;
+        while (*p == ' ' || *p == '\t') p++;
+        if (*p == '#' || *p == '\n' || *p == '\r' || !*p) continue;
+        char* tok = NULL;
+        u32 start = (u32)strtoul(p, &tok, 16) & ~1u;   /* Thumb bit, as --entries */
+        if (tok == p || start < GBA_ROM_START) {
+            fprintf(stderr, "Error: %s:%d: bad code range (no/low start address)\n",
+                    path, lineno);
+            fclose(f); free(pairs); return -1;
+        }
+        p = tok;
+        while (*p == ' ' || *p == '\t') p++;
+        u32 end = (u32)strtoul(p, &tok, 16);
+        if (tok == p || end <= start) {
+            fprintf(stderr, "Error: %s:%d: bad code range (need end > start)\n",
+                    path, lineno);
+            fclose(f); free(pairs); return -1;
+        }
+        GROW(pairs, n, cap, CodeRangePair);
+        pairs[n].start = start;
+        pairs[n].end = end;
+        n++;
+    }
+    fclose(f);
+    if (n > 1) {
+        qsort(pairs, (size_t)n, sizeof(CodeRangePair), code_range_cmp);
+        for (int i = 1; i < n; i++) {
+            if (pairs[i].start < pairs[i - 1].end) {
+                fprintf(stderr, "Error: %s: code ranges %08X-%08X and %08X-%08X overlap\n",
+                        path, pairs[i - 1].start, pairs[i - 1].end,
+                        pairs[i].start, pairs[i].end);
+                free(pairs); return -1;
+            }
+        }
+    }
+    ctx->code_range_start = malloc(sizeof(u32) * (size_t)(n > 0 ? n : 1));
+    ctx->code_range_end = malloc(sizeof(u32) * (size_t)(n > 0 ? n : 1));
+    if (!ctx->code_range_start || !ctx->code_range_end) {
+        free(pairs); return -1;
+    }
+    for (int i = 0; i < n; i++) {
+        ctx->code_range_start[i] = pairs[i].start;
+        ctx->code_range_end[i] = pairs[i].end;
+    }
+    ctx->num_code_ranges = n;
+    free(pairs);
+    return n;
+}
+
 void analysis_run(AnalysisCtx* ctx) {
+    /* Phase 0: with a code-range file, everything outside the listed ranges
+     * is data, so no sweep or entry queued below can decode it. */
+    mark_code_ranges(ctx);
     /* ROM header entry first, then the title's extra entries (function
      * pointers the descent can't see), in that order: queue order decides
      * which function a shared block is first attributed to. */
@@ -1152,6 +1331,9 @@ void analysis_run(AnalysisCtx* ctx) {
                pass + 1, added, queued);
         if (added == 0) break;
     }
+    if (ctx->num_code_ranges > 0)
+        printf("[analysis] %u literal-pool word(s) inside the code ranges marked data\n",
+               ctx->literal_words);
 
     /* Phase 5: Split blocks at branch targets that land mid-block.
      * If a branch targets address X, and X is inside block [A, B) where A < X < B,
