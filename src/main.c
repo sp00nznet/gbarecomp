@@ -26,6 +26,8 @@ static void print_usage(const char* prog) {
     fprintf(stderr, "\nTranslate options:\n");
     fprintf(stderr, "  -o <file>         Output C file path (required)\n");
     fprintf(stderr, "  --multi           Write a buildable multi-file project into -o <dir>\n");
+    fprintf(stderr, "  --func-file-mb <n> Pack funcs_*.c at function boundaries under an n-MB\n");
+    fprintf(stderr, "                      budget (with --multi; 0/absent = legacy split)\n");
     fprintf(stderr, "\nAnalyze/translate options:\n");
     fprintf(stderr, "  --entries <file>  Extra entry points, one hex address per line\n");
 }
@@ -169,12 +171,15 @@ static int cmd_analyze(const char* rom_path, int argc, char* argv[]) {
 static int cmd_translate(const char* rom_path, int argc, char* argv[]) {
     const char* output_path = NULL;
     bool multi_file = false;
+    long long func_file_mb = 0;
 
     for (int i = 0; i < argc; i++) {
         if (strcmp(argv[i], "-o") == 0 && i + 1 < argc) {
             output_path = argv[++i];
         } else if (strcmp(argv[i], "--multi") == 0) {
             multi_file = true;
+        } else if (strcmp(argv[i], "--func-file-mb") == 0 && i + 1 < argc) {
+            func_file_mb = atoll(argv[++i]);
         }
     }
 
@@ -200,6 +205,7 @@ static int cmd_translate(const char* rom_path, int argc, char* argv[]) {
     printf("\n--- Translation Phase ---\n");
 
     if (multi_file) {
+        g_func_file_budget = func_file_mb > 0 ? func_file_mb * 1048576LL : 0;
         int num_files = translate_multi(rom, analysis, output_path);
         if (num_files < 0) {
             fprintf(stderr, "Error: failed to create output directory '%s'\n", output_path);
